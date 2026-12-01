@@ -5,7 +5,8 @@ the 12 active lambda columns - the residue types present in CTD2's
 sequence; the other 8 columns are pinned at the optimized M1_24 values in
 every sample and therefore carry no information - and fits one BFF GP
 (single committee member) to the 12-dimensional vectors with mean Rg
-outputs. Reports held-out metrics on a random 80/20 split.
+(mean over simulation frames) outputs. Reports held-out metrics on a
+random 80/20 split.
 
 Outputs in ``campaign_ctd2/fit<NNNN>/`` (NNNN = split tag, e.g. fit8020
 for the default 80/20; pass a fraction to override, e.g. ``0.1`` for
@@ -148,7 +149,7 @@ def main():
         "n_hyper_max": N_HYPER_MAX,
         "test": regression_metrics(observed, predicted),
         "baseline_train_mean": regression_metrics(observed, baseline),
-        "units": "nm (mass-weighted Rg, frame mean over 500 ns)",
+        "units": "nm (mass-weighted Rg, mean over simulation frames, 500 ns)",
     }
     for name, block in (
         ("GP", metrics["test"]),

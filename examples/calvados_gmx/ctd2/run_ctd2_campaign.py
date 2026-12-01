@@ -348,7 +348,7 @@ def build_dataset(points, names):
             "engine": "openmm",
             "experimental_rg_nm": record[1],
             "experimental_rg_err_nm": record[2],
-            "qoi": "mass-weighted Rg, frame mean, wrap-safe",
+            "qoi": "mass-weighted Rg, mean over simulation frames, wrap-safe",
         },
     )
     dataset.write(str(OUT / "rg_ctd2.pt"))
