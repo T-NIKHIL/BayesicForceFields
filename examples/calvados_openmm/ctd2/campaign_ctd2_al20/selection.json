@@ -1,0 +1,204 @@
+{
+  "n_points": 20,
+  "allocation": {
+    "base_per_region": 2,
+    "extra_regions": [
+      7,
+      0,
+      4,
+      3
+    ],
+    "quota_by_region": {
+      "0": 3,
+      "1": 2,
+      "2": 2,
+      "3": 3,
+      "4": 3,
+      "5": 2,
+      "6": 2,
+      "7": 3
+    }
+  },
+  "split_dimensions": [
+    "lambda SER",
+    "lambda THR",
+    "lambda ALA"
+  ],
+  "split_correlations": [
+    [
+      "lambda SER",
+      -0.9407125521083307
+    ],
+    [
+      "lambda THR",
+      -0.2677839997116361
+    ],
+    [
+      "lambda ALA",
+      -0.08072473491367507
+    ]
+  ],
+  "fold_rmse": {
+    "0": 0.27808486653026643,
+    "1": 0.15265470563883715,
+    "2": 0.17513797685144267,
+    "3": 0.25433416229575173,
+    "4": 0.2546344438087401,
+    "5": 0.18442989298788823,
+    "6": 0.16016555538471927,
+    "7": 0.2832960551111039
+  },
+  "priority_worst_first": [
+    7,
+    0,
+    4,
+    3,
+    5,
+    2,
+    6,
+    1
+  ],
+  "selected": [
+    {
+      "selection_order": 1,
+      "sobol_index": 76,
+      "region": 7,
+      "rg_old_nm": 1.60239989,
+      "min_distance_nm": 0.952286236872387
+    },
+    {
+      "selection_order": 2,
+      "sobol_index": 119,
+      "region": 7,
+      "rg_old_nm": 1.825695358,
+      "min_distance_nm": 1.9650655438720397
+    },
+    {
+      "selection_order": 3,
+      "sobol_index": 92,
+      "region": 7,
+      "rg_old_nm": 2.002261926,
+      "min_distance_nm": 1.653067026324777
+    },
+    {
+      "selection_order": 4,
+      "sobol_index": 261,
+      "region": 0,
+      "rg_old_nm": 2.539882978,
+      "min_distance_nm": 1.871741787587464
+    },
+    {
+      "selection_order": 5,
+      "sobol_index": 373,
+      "region": 0,
+      "rg_old_nm": 2.433708842,
+      "min_distance_nm": 1.5866670839557286
+    },
+    {
+      "selection_order": 6,
+      "sobol_index": 490,
+      "region": 0,
+      "rg_old_nm": 2.4412713740000003,
+      "min_distance_nm": 1.5339947302050154
+    },
+    {
+      "selection_order": 7,
+      "sobol_index": 412,
+      "region": 4,
+      "rg_old_nm": 2.422116252,
+      "min_distance_nm": 1.498396905587009
+    },
+    {
+      "selection_order": 8,
+      "sobol_index": 508,
+      "region": 4,
+      "rg_old_nm": 2.289459608,
+      "min_distance_nm": 1.4920355287695137
+    },
+    {
+      "selection_order": 9,
+      "sobol_index": 299,
+      "region": 4,
+      "rg_old_nm": 2.39116429,
+      "min_distance_nm": 1.3331385249101821
+    },
+    {
+      "selection_order": 10,
+      "sobol_index": 41,
+      "region": 3,
+      "rg_old_nm": 1.747898454,
+      "min_distance_nm": 1.5058824489283653
+    },
+    {
+      "selection_order": 11,
+      "sobol_index": 158,
+      "region": 3,
+      "rg_old_nm": 1.7112953279999998,
+      "min_distance_nm": 1.4680301868119725
+    },
+    {
+      "selection_order": 12,
+      "sobol_index": 182,
+      "region": 3,
+      "rg_old_nm": 1.790353804,
+      "min_distance_nm": 1.4672425283857735
+    },
+    {
+      "selection_order": 13,
+      "sobol_index": 11,
+      "region": 5,
+      "rg_old_nm": 1.8538977420000002,
+      "min_distance_nm": 1.4252986231306866
+    },
+    {
+      "selection_order": 14,
+      "sobol_index": 428,
+      "region": 5,
+      "rg_old_nm": 1.9390432520000003,
+      "min_distance_nm": 1.3885391788271002
+    },
+    {
+      "selection_order": 15,
+      "sobol_index": 174,
+      "region": 2,
+      "rg_old_nm": 2.32386415,
+      "min_distance_nm": 1.4585353936693177
+    },
+    {
+      "selection_order": 16,
+      "sobol_index": 362,
+      "region": 2,
+      "rg_old_nm": 2.2846428879999996,
+      "min_distance_nm": 1.3581918099334247
+    },
+    {
+      "selection_order": 17,
+      "sobol_index": 147,
+      "region": 6,
+      "rg_old_nm": 2.4981982019999998,
+      "min_distance_nm": 1.3433223613488245
+    },
+    {
+      "selection_order": 18,
+      "sobol_index": 87,
+      "region": 6,
+      "rg_old_nm": 2.19454242,
+      "min_distance_nm": 1.3284817442594399
+    },
+    {
+      "selection_order": 19,
+      "sobol_index": 482,
+      "region": 1,
+      "rg_old_nm": 2.1080024820000003,
+      "min_distance_nm": 1.384466483555157
+    },
+    {
+      "selection_order": 20,
+      "sobol_index": 498,
+      "region": 1,
+      "rg_old_nm": 1.832914828,
+      "min_distance_nm": 1.3751233106720344
+    }
+  ],
+  "notes": "regions are median splits of the split dimensions over the 512-sample design; spacing is Euclidean in the 12 active lambda dimensions; region-guided reruns at friction 0.01 also give an old-vs-new comparison on identical lambdas"
+}

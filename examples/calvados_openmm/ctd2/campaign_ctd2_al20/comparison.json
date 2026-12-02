@@ -1,0 +1,17 @@
+{
+  "friction_ps": 0.01,
+  "parent_friction_ps": 1.16,
+  "protocol": "parent",
+  "equil_ns": 50.0,
+  "production_ns": 500.0,
+  "samples": [
+    {
+      "index": 482,
+      "rg_mean_nm": 2.0962274493063195,
+      "rg_sem_nm": 0.007187043650266725,
+      "n_blocks": 500,
+      "parent_1_16_mean_nm": 2.1080024820000003,
+      "difference_nm": -0.011775032693680743
+    }
+  ]
+}
