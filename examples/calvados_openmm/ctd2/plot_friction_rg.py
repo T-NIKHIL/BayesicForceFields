@@ -32,13 +32,15 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
 from examples.calvados_openmm import run_pilot_openmm as rp  # noqa: E402
-from examples.calvados_openmm.ctd2 import (  # noqa: E402
-    run_ctd2_campaign as parent,
-    run_ctd2_friction_campaign as corrected,
-)
+from examples.calvados_openmm import run_protein_campaign as parent  # noqa: E402
 
 PARENT = parent.OUT
-CORRECTED = corrected.OUT
+# The historical friction-validation campaign (10 ns + 100 ns at the
+# corrected friction), produced by run_ctd2_campaign --protocol validation
+# before the campaign scripts were merged into one file.
+CORRECTED = parent.HERE / "campaign_ctd2_friction_0_01"
+VALIDATION_EQUIL_STEPS = 2_000_000
+VALIDATION_PROD_STEPS = 10_000_000
 FRAME_NS = parent.REPORT_INTERVAL * rp.DT / 1000  # 10 ps = 0.01 ns
 SEGMENT_NS = 50.0 # Window each REg trace is cut into for estimating autocorrelation
 COLOR_NEW = "tab:blue"
@@ -449,8 +451,8 @@ def main():
             {
                 "friction_ps": rp.FRICTION_COEFF,
                 "parent_friction_ps": 1.16,
-                "equil_ns": corrected.EQUIL_STEPS * rp.DT * 0.5 / 1000,
-                "production_ns": corrected.PROD_STEPS * rp.DT / 1000,
+                "equil_ns": VALIDATION_EQUIL_STEPS * rp.DT * 0.5 / 1000,
+                "production_ns": VALIDATION_PROD_STEPS * rp.DT / 1000,
                 "block_ns": 1.0,
                 "experimental_rg_nm": exp_rg,
                 "experimental_rg_err_nm": exp_err,

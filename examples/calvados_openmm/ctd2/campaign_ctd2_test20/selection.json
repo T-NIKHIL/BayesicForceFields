@@ -1,0 +1,36 @@
+{
+  "mode": "fresh",
+  "n_points": 20,
+  "source": "rows 512..531 of the seed-2026 scrambled Sobol sequence over the 12 active columns (continuation of the 512-sample campaign design)",
+  "regression_check_passed": true,
+  "split_dimensions": [
+    "lambda SER",
+    "lambda THR",
+    "lambda ALA"
+  ],
+  "split_medians_512": [
+    0.5006965344827622,
+    0.5002475221501663,
+    0.5000055665355175
+  ],
+  "region_counts": [
+    2,
+    4,
+    2,
+    2,
+    2,
+    2,
+    4,
+    2
+  ],
+  "min_distance_to_512_nm_units": {
+    "min": 0.5590510275409484,
+    "median": 0.7226887220361122,
+    "max": 0.8269301694929171
+  },
+  "min_neighbor_spacing_among_new": {
+    "min": 0.7361031852688888,
+    "median": 0.9697437105876692
+  },
+  "note": "no region forcing: a test set should represent the space; region labels use the 512-campaign medians for comparability with the LOSO fold definitions"
+}

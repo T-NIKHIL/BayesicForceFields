@@ -7,10 +7,9 @@
 #SBATCH --mail-type=FAIL
 
 # One array task = one of the 20 region-guided vectors selected by
-# sample_new_points.py (points.csv, selection order = task id): rerun at
-# the corrected friction 0.01 with the PARENT campaign protocol
-# (50 ns equilibration + 500 ns production), --parent of
-# run_ctd2_friction_campaign.py.
+# sample_new_points.py --mode select (points.csv, selection order = task
+# id): rerun at the corrected friction 0.01 with the PARENT campaign
+# protocol (50 ns equilibration + 500 ns production).
 #
 # Chain behavior (per the Aurum agent rules):
 # - a task whose rg.txt already exists exits immediately (NO_RESUBMIT)
@@ -63,8 +62,9 @@ for i in range(mm.Platform.getNumPlatforms()):
     print(f"  {mm.Platform.getPlatform(i).getName()}")
 PY
 
-python -m examples.calvados_openmm.ctd2.run_ctd2_friction_campaign \
-    --parent --out "$CAMPAIGN_DIR" "$SOBOL_INDEX"
+python -m examples.calvados_openmm.run_protein_campaign \
+    --protein CTD2 --protocol parent --compare-to "$REPO/examples/calvados_openmm/ctd2/campaign_ctd2" \
+    --out "$CAMPAIGN_DIR" "$SOBOL_INDEX"
 
 if [ -f "$SAMPLE_DIR/rg.txt" ]; then
     touch "$SAMPLE_DIR/NO_RESUBMIT"

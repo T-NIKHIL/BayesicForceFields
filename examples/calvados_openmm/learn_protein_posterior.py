@@ -35,11 +35,11 @@ marginals.png (posterior histograms with the prior overlaid).
 
 Run from the repository root:
 
-    python -m examples.calvados_openmm.ctd2.learn_ctd2_posterior
-    python -m examples.calvados_openmm.ctd2.learn_ctd2_posterior \
+    python -m examples.calvados_openmm.learn_protein_posterior
+    python -m examples.calvados_openmm.learn_protein_posterior \
         --model examples/calvados_openmm/ctd2/campaign_ctd2/fit8020_linear/rg_ctd2_12d.lgp \
         --num-warmup 500 --num-samples 1000
-    python -m examples.calvados_openmm.ctd2.learn_ctd2_posterior --prior beta
+    python -m examples.calvados_openmm.learn_protein_posterior --prior beta
 """
 
 import argparse
@@ -62,10 +62,10 @@ from bff.bayes.kernels import gaussian_kernel  # noqa: E402
 
 # Importing the fit module registers LinearMean, which the saved linear
 # models reference in their pickled mean.
-import examples.calvados_openmm.ctd2.fit_ctd2_gp  # noqa: E402, F401
+import examples.calvados_openmm.fit_protein_gp  # noqa: E402, F401
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_MODEL = HERE / "campaign_ctd2" / "fit8020" / "rg_ctd2_12d.lgp"
+DEFAULT_MODEL = HERE / "ctd2" / "campaign_ctd2" / "fit8020" / "rg_ctd2_12d.lgp"
 LAMBDA_LOW, LAMBDA_HIGH = 0.001, 0.999
 PYRO_SEED = 2026
 BETA_PRIOR_NAME = "independent_beta"
@@ -201,7 +201,7 @@ def marginal_plot(samples, prior_kind, prior, out_file):
 
 def sorted_names():
     """The 12 active lambda names in one-letter order, from the fit."""
-    from examples.calvados_openmm.ctd2.fit_ctd2_gp import active_columns
+    from examples.calvados_openmm.fit_protein_gp import active_columns
     from bff.qoi.dataset import QoIDataset
 
     dataset = QoIDataset.load(str(HERE / "campaign_ctd2" / "rg_ctd2.pt"))
