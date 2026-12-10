@@ -1,12 +1,10 @@
 """Sobol stickiness campaign for one c2_rg.csv protein: N lambdas x MD.
 
-Defaults reproduce the CTD2 campaign that produced campaign_ctd2/ (512
-lambda vectors x 500 ns); --protein/--out/--n-samples/--equil-ns/
---prod-ns retarget the same machinery to any protein in
-examples/calvados/c2_rg.csv and any protocol (run_protein_campaign
-wraps the common retargetings). The sampler runs the corrected friction
-0.01 ps^-1 (FRICTION_COEFF below; see the friction-validation analysis
-in plot_friction_rg.py for why 100 ns at 0.01 is enough).
+settings.yaml is the driver: the campaign: section selects the protein
+(campaign.protein, any id in examples/calvados/c2_rg.csv), the campaign
+directory, the Sobol size and the protocol lengths, and a missing
+constant stops at import with the key and the file. The sample index is
+the only command-line input.
 
 The Sobol-campaign pattern of run_sobol_campaign.py generalized to the
 protocol and protein of run_pilot_openmm.py:
@@ -54,56 +52,44 @@ import csv
 import io
 import json
 import os
+import shutil
 import sys
 import time
+import warnings
 from pathlib import Path
 
 import numpy as np
-import pandas as pd
-from scipy.stats import qmc
-
 import openmm as mm
 import openmm.app as app
 import openmm.unit as unit
+import pandas as pd
 
 from examples.calvados.fetch_data import RAW, verified_bytes
 from examples.calvados_openmm import run_pilot_openmm as rp
+from examples.calvados_openmm.sample_points import parameter_names, sobol_points
+from examples.calvados_openmm.utils import SETTINGS_FILE, campaign_dir, setting
 
-PROTEIN_ID = 'CTD2'
+# The campaign that this script runs, from the campaign: section of
+# settings.yaml (the driver file); null falls back as commented there.
+CAMPAIGN_PROTEIN = setting("campaign", "protein")
+CAMPAIGN_POINTS_CSV = setting("campaign", "points_csv")
+CAMPAIGN_COMPARE_TO = setting("campaign", "compare_to")
 
 HERE = Path(__file__).resolve().parent
-# The CTD2 default campaign location; other proteins default to
-# HERE / <protein.lower()> / campaign_<protein.lower()> (see run_campaign).
-OUT = HERE / "ctd2" / "campaign_ctd2"
+OUT = campaign_dir(CAMPAIGN_PROTEIN)
 
-# The Sobol design (seed, range, default size) lives in sample_points,
-# which owns design generation; the MD seed below is the integrator's.
-from examples.calvados_openmm.sample_points import (  # noqa: E402
-    N_SAMPLES,
-    SOBOL_SEED,
-    parameter_names,
-    sobol_points,
-)
-SEED = 2026  # MD seed: integrator and velocity seeds are SEED + sample index
+SEED = setting("md", "seed")  # MD seed: integrator/velocity = SEED + sample index
 
-# Integrator and simulation settings
-FRICTION_COEFF = 0.01         # ps^-1 (for openMM)
+DT = setting("md", "dt_ps") # ps; equilibration at DT/2
+
 # then 500 ns production at dt 0.01, frames every 10 ps.
 # Equilibration 50 ns = 50_000 ps / 0.005 ps = 10_000_000 steps.
 # Production 500 ns = 500_000 ps / 0.01 ps = 50_000_000 steps.
-EQUIL_STEPS = 10_000_000      # 50 ns at dt 0.005
-PROD_STEPS = 50_000_000       # 500 ns at dt 0.01 ps
-REPORT_INTERVAL = 1_000       # steps between trajectory frames = 10 ps at dt 0.01
-CHECKPOINT_INTERVAL = 500_000 # steps between context checkpoints (~40 s on OpenCL)
-PROGRESS_INTERVAL = 50_000    # steps between progress prints (~5 s on OpenCL; user-tunable)
+REPORT_INTERVAL = setting("md", "report_interval")
+CHECKPOINT_INTERVAL = setting("md", "checkpoint_interval")
+PROGRESS_INTERVAL = setting("md", "progress_interval")
 
-# Protocol lengths of the most recent main() call, recorded for the
-# dataset metadata; the module defaults are the parent 50 ns + 500 ns.
-equilibration_ns = rp.EQUIL_STEPS * rp.DT * 0.5 / 1000
-production_ns = rp.PROD_STEPS * rp.DT / 1000
-
-
-def set_lambda_in_particle_records(lam_by_three, protein_id=PROTEIN_ID):
+def set_lambda_in_particle_records(lam_by_three, protein_id=CAMPAIGN_PROTEIN):
     """Bead records with per-sample stickiness overrides applied.
 
     The lambda of every bead - including the X/Z terminal pseudo-types,
@@ -122,10 +108,10 @@ def set_lambda_in_particle_records(lam_by_three, protein_id=PROTEIN_ID):
 def run_sample(
     index,
     lam_by_three,
-    protein_id=PROTEIN_ID,
-    out_dir=None,
-    equil_steps=None,
-    prod_steps=None,
+    protein_id,
+    out_dir,
+    equil_steps,
+    prod_steps
 ):
     """One Sobol trajectory; caches to out_dir/vec_<index>/.
 
@@ -140,9 +126,6 @@ def run_sample(
     Scratch files carry the out_dir name in their prefix so concurrent
     campaigns on one node cannot collide.
     """
-    out_dir = (out_dir or OUT).resolve()
-    equil_steps = rp.EQUIL_STEPS if equil_steps is None else equil_steps
-    prod_steps = rp.PROD_STEPS if prod_steps is None else prod_steps
     pdb_name = f"{protein_id.lower()}.pdb"
     prefix = f"{out_dir.name}_vec{index:03d}"
     sample_dir = out_dir / f"vec_{index:03d}"
@@ -165,14 +148,15 @@ def run_sample(
     kappa, lB, RT = rp.debye(temp, ionic)
 
     system, box = rp.simulation_box(particle_records)
-    # The potential energy function, bonded parameters, cutoffs and LJ parameters are defined in run_pilot_openmm.py
+    # The potential energy function, bonded parameters, cutoffs and LJ
+    # parameters are defined in run_pilot_openmm.py.
     rp.add_pair_force(system, particle_records, kappa, lB, RT)
     positions = rp.input_positions(particle_records)
     rp.write_pdb(sample_dir / pdb_name, particle_records, positions, box)
     topology = rp.build_topology(particle_records, sequence)
 
     integrator = mm.LangevinMiddleIntegrator(
-        temp * unit.kelvin, FRICTION_COEFF, rp.DT * 0.5
+        temp * unit.kelvin, setting("md", "friction_ps"), DT * 0.5
     )
     integrator.setRandomNumberSeed(SEED + index)
     platforms = [
@@ -204,17 +188,19 @@ def run_sample(
         )
         print(
             f"vec_{index:03d}: equilibration {equil_steps} steps at "
-            f"dt {rp.DT * 0.5} ps on {platform_name}",
+            f"dt {DT * 0.5} ps on {platform_name}",
             flush=True,
         )
         simulation.step(equil_steps)
 
-    integrator.setStepSize(rp.DT)
+    integrator.setStepSize(DT)
     # .dcd stored on scratch
     dcd_path = scratch / f"{prefix}.dcd"
+    # Report metrics
     simulation.reporters.append(
         app.DCDReporter(str(dcd_path), REPORT_INTERVAL, append=resumed)
     )
+    # Save checkpoint
     simulation.reporters.append(
         app.CheckpointReporter(str(checkpoint), CHECKPOINT_INTERVAL)
     )
@@ -225,7 +211,7 @@ def run_sample(
         remaining = 0
     print(
         f"vec_{index:03d}: production {remaining}/{prod_steps} steps "
-        f"at dt {rp.DT} ps",
+        f"at dt {DT} ps",
         flush=True,
     )
     step = max(simulation.currentStep - equil_steps, 0)
@@ -253,7 +239,7 @@ def run_sample(
     return rg, time.time()
 
 
-def build_dataset(points, names, protein_id=PROTEIN_ID, out_dir=None):
+def build_dataset(points, names, protein_id=CAMPAIGN_PROTEIN, out_dir=None):
     """Assemble the BFF QoIDataset from whatever samples are complete."""
     out_dir = (out_dir or OUT).resolve()
     from bff.qoi.dataset import QoIDataset
@@ -297,132 +283,139 @@ def build_dataset(points, names, protein_id=PROTEIN_ID, out_dir=None):
     print(f"QoI dataset: {out_dir / f'rg_{protein_id.lower()}.pt'}", flush=True)
 
 
-def parse_args():
-    """Sample indices plus the campaign definition from the command line.
+def check_pinned_columns(points, names, protein_id, tolerance=1e-9):
+    """Fail loudly if the design's column order is not parameter_names order.
 
-    Defaults reproduce the CTD2 parent campaign; other proteins pass
-    --protein/--out, and shorter validated protocols pass --equil-ns/
-    --prod-ns (the friction analysis: 10 ns + 100 ns at friction 0.01
-    samples ~6x more effective time than the parent 50 ns + 500 ns).
+    The Sobol design varies only the residues present in the sequence and
+    pins every absent residue at its own optimized lambda. A column-order
+    mismatch between the design generator and the names used here shows up
+    as a supposedly-pinned column that varies (or a pinned value that is
+    another residue's optimized lambda) - the ctd2_old defect. Columns are
+    three-letter sorted, the canonical order of parameter_names().
+
+    ``tolerance`` reflects the precision of the source: designs compared
+    in memory are exact (1e-9); CSV rows written with d decimals are
+    compared with half that rounding unit.
     """
-    import argparse
+    import io
 
-    parser = argparse.ArgumentParser(
-        description="Sobol stickiness campaign for one c2_rg.csv protein.",
-    )
-    parser.add_argument(
-        "indices", nargs="*", type=int,
-        help="sample indices to run; all N_SAMPLES when empty. One index "
-             "per array task is the Slurm entry point.",
-    )
-    parser.add_argument(
-        "--protein", default=PROTEIN_ID,
-        help=f"protein id in examples/calvados/c2_rg.csv (default {PROTEIN_ID})",
-    )
-    parser.add_argument(
-        "--out", type=Path, default=None,
-        help="campaign directory (default: ctd2/campaign_ctd2 for CTD2, "
-             "else <protein>/campaign_<protein> next to this script)",
-    )
-    parser.add_argument(
-        "--n-samples", type=int, default=N_SAMPLES,
-        help=f"Sobol sequence size; powers of 2 stay balanced "
-             f"(default {N_SAMPLES})",
-    )
-    parser.add_argument(
-        "--equil-ns", type=float, default=None,
-        help="equilibration length in ns (default: the parent 50 ns)",
-    )
-    parser.add_argument(
-        "--prod-ns", type=float, default=None,
-        help="production length in ns (default: the parent 500 ns)",
-    )
-    parser.add_argument(
-        "--protocol", default="parent", choices=("validation", "parent"),
-        help="protocol preset: 'parent' (50 ns + 500 ns, default) or "
-             "'validation' (10 ns + 100 ns; explicit --equil-ns/--prod-ns "
-             "override the preset)",
-    )
-    parser.add_argument(
-        "--from-points", type=Path, default=None, metavar="CSV",
-        help="run explicit lambda rows from a points.csv with 'lambda "
-             "<THREE>' columns (e.g. sample_points --mode fresh); "
-             "positional integers are CSV row numbers, not Sobol indices",
-    )
-    parser.add_argument(
-        "--compare-to", type=Path, default=None, metavar="DIR",
-        help="reference campaign directory: after each sample report its "
-             "mean against vec_<index>/rg.txt there and write "
-             "comparison.json in the output directory",
-    )
-    args = parser.parse_args()
-    args.point_records = None
-    if args.from_points is not None:
-        with open(args.from_points) as handle:
-            args.point_records = list(csv.DictReader(handle))
-        if not args.point_records:
-            raise SystemExit(f"{args.from_points} has no data rows")
-        if not args.indices:
-            args.indices = list(range(len(args.point_records)))
-    return args
+    residues = pd.read_csv(io.BytesIO(verified_bytes(RAW / "residues.csv")))
+    one_to_three = dict(zip(residues["one"], residues["three"]))
+    optimized = dict(zip(residues["three"], residues["lambdas"].astype(float)))
+    sequence, _, _ = rp.type_sequence(protein_id)
+    present = {one_to_three[one] for one in set(sequence)}
+    for position, name in enumerate(names):
+        three = name.split()[1]
+        if three in present:
+            continue
+        column = points[:, position]
+        spread = float(column.max() - column.min())
+        if spread > tolerance:
+            raise SystemExit(
+                f"run_protein_campaign: column {position} ({name}) is for "
+                f"residue {three}, absent from {protein_id}, but varies by "
+                f"{spread:g} across the design; the design matrix is not "
+                "in parameter_names (three-letter sorted) order"
+            )
+        if abs(float(column[0]) - optimized[three]) > tolerance:
+            raise SystemExit(
+                f"run_protein_campaign: column {position} ({name}) pins "
+                f"{three} at {column[0]:.6f}, not its own optimized lambda "
+                f"{optimized[three]:.6f}; the design matrix is not in "
+                "parameter_names (three-letter sorted) order"
+            )
 
 
-def run_campaign(args):
+def resolve_path(value):
+    """A settings.yaml path: absolute, else relative to this directory."""
+    path = Path(value)
+    return path if path.is_absolute() else HERE / path
+
+
+def run_campaign(indices=()):
+    """Run the campaign defined by settings.yaml; indices restrict it."""
     global equilibration_ns, production_ns
-    if args.equil_ns is None and args.prod_ns is None and args.protocol == "validation":
-        args.equil_ns, args.prod_ns = 10.0, 100.0
-    equil_steps = (
-        rp.EQUIL_STEPS if args.equil_ns is None
-        else int(round(args.equil_ns * 1000 / (rp.DT * 0.5)))
-    )
-    prod_steps = (
-        rp.PROD_STEPS if args.prod_ns is None
-        else int(round(args.prod_ns * 1000 / rp.DT))
-    )
-    equilibration_ns = equil_steps * rp.DT * 0.5 / 1000
-    production_ns = prod_steps * rp.DT / 1000
-    out_dir = args.out or (
-        OUT if args.protein == "CTD2"
-        else HERE / args.protein.lower() / f"campaign_{args.protein.lower()}"
-    )
-    out_dir = Path(out_dir).resolve()
+    equilibration_ns = setting('md', 'equil_steps') * DT * 0.5 / 1000
+    production_ns = setting('md', 'prod_steps') * DT / 1000
+    out_dir = OUT.resolve()
+    if out_dir.exists():
+        warnings.warn(
+            f"run_protein_campaign: campaign directory {out_dir} already "
+            "exists; samples with rg.txt are skipped, the rest append to it",
+            stacklevel=2,
+        )
     out_dir.mkdir(parents=True, exist_ok=True)
+    # A copy of settings.yaml travels with the campaign: the provenance
+    # of every constant the run used, however the file changes later.
+    settings_copy = out_dir / "settings.yaml"
+    if not settings_copy.exists():
+        shutil.copyfile(SETTINGS_FILE, settings_copy)
+        print(f"settings copied to {settings_copy}", flush=True)
     # Lambda for each AA sorted by One Letter AA Codes
     names = parameter_names()
-    if args.point_records is not None:
+    tolerance = 1e-9  # in-memory designs are exact; CSVs set their own
+    if CAMPAIGN_POINTS_CSV is not None:
         # Explicit lambda rows (sample_points --mode fresh): the CSV
         # columns are in GP order, including the pinned absent residues.
-        points = np.array(
-            [[float(row[name]) for name in names] for row in args.point_records]
+        with open(resolve_path(CAMPAIGN_POINTS_CSV)) as handle:
+            point_records = list(csv.DictReader(handle))
+        if not point_records:
+            raise SystemExit(f"{CAMPAIGN_POINTS_CSV} has no data rows")
+        # The pinned columns must match the optimized lambdas up to the
+        # CSV's written precision, not in-memory exactness.
+        decimals = max(
+            (
+                len(cell.partition(".")[2])
+                for row in point_records
+                for cell in row.values()
+                if cell and "." in cell
+            ),
+            default=0,
         )
-        n_design = len(points)
-        if not args.indices:
-            args.indices = list(range(n_design))
+        tolerance = 0.5 * 10 ** (-decimals) + 1e-12
+        points = np.array(
+            [[float(row[name]) for name in names] for row in point_records]
+        )
     else:
-        points = sobol_points(args.protein, args.n_samples)
+        points = sobol_points(CAMPAIGN_PROTEIN, setting('sobol', 'n_samples'))
         np.savetxt(out_dir / "sobol_points.txt", points, fmt="%.6f")
-        n_design = args.n_samples
+    n_design = len(points)
+    check_pinned_columns(points, names, CAMPAIGN_PROTEIN, tolerance=tolerance)
 
     # Array-task entry point: exactly one sample index when given.
-    indices = range(n_design)
-    if args.indices:
-        for index in args.indices:
+    if not indices:
+        indices = range(n_design)
+    else:
+        for index in indices:
             if not 0 <= index < n_design:
                 raise SystemExit(
                     f"sample index {index} outside 0..{n_design - 1}"
                 )
-        indices = args.indices
 
-    frames_per_block = int(1000 / (REPORT_INTERVAL * rp.DT))
+    frames_per_block = int(1000 / (REPORT_INTERVAL * DT))
+    # Compares the Rg against each sample in another campaign directory.
+    compare_to = (
+        resolve_path(CAMPAIGN_COMPARE_TO)
+        if CAMPAIGN_COMPARE_TO is not None else None
+    )
+
+    # Run CALVADOS for each sample index
     comparison = []
     for index in indices:
         lam_by_three = {
             name.split()[1]: float(value)
             for name, value in zip(names, points[index])
         }
+
         rg, cached_seconds = run_sample(
-            index, lam_by_three, args.protein, out_dir, equil_steps, prod_steps
+            index,
+            lam_by_three,
+            CAMPAIGN_PROTEIN,
+            out_dir,
+            setting('md', 'equil_steps'),
+            setting('md', 'prod_steps')
         )
+
         if cached_seconds is None:
             print(
                 f"vec_{index:03d}: Rg {rg.mean():.4f} nm (cached)",
@@ -435,11 +428,14 @@ def run_campaign(args):
                 f"({seconds:.0f} s)",
                 flush=True,
             )
-        if args.compare_to is not None:
+
+        if compare_to is not None:
             n_blocks = len(rg) // frames_per_block
-            means = rg[: n_blocks * frames_per_block].reshape(n_blocks, frames_per_block).mean(axis=1)
+            means = rg[: n_blocks * frames_per_block].reshape(
+                n_blocks, frames_per_block
+            ).mean(axis=1)
             mean, sem = means.mean(), means.std(ddof=1) / np.sqrt(n_blocks)
-            reference_file = args.compare_to / f"vec_{index:03d}" / "rg.txt"
+            reference_file = compare_to / f"vec_{index:03d}" / "rg.txt"
             reference_mean = (
                 float(np.loadtxt(reference_file).mean())
                 if reference_file.is_file() else float("nan")
@@ -457,18 +453,17 @@ def run_campaign(args):
             print(
                 f"vec_{index:03d}: block mean {mean:.4f} +- {sem:.4f} nm "
                 f"({n_blocks} blocks) | reference "
-                f"{args.compare_to.name} -> {reference_mean:.4f} nm "
+                f"{compare_to.name} -> {reference_mean:.4f} nm "
                 f"| difference {mean - reference_mean:+.4f} nm",
                 flush=True,
             )
 
-    if args.compare_to is not None:
+    if compare_to is not None:
         (out_dir / "comparison.json").write_text(
             json.dumps(
                 {
-                    "friction_ps": rp.FRICTION_COEFF,
-                    "reference_campaign": str(args.compare_to),
-                    "protocol": args.protocol,
+                    "friction_ps": setting("md", "friction_ps"),
+                    "reference_campaign": str(compare_to),
                     "equil_ns": equilibration_ns,
                     "production_ns": production_ns,
                     "samples": comparison,
@@ -494,12 +489,27 @@ def run_campaign(args):
                 }
             )
     pd.DataFrame(manifest_rows).to_csv(out_dir / "manifest.csv", index=False)
-    if not args.indices or 0 in args.indices:
-        build_dataset(points, names, args.protein, out_dir)
+    if not indices or 0 in indices:
+        build_dataset(points, names, CAMPAIGN_PROTEIN, out_dir)
+
+
+def read_indices(argv):
+    """The sample indices to run, from the bare command line.
+
+    The Slurm array task passes exactly one index (job.sh maps
+    SLURM_ARRAY_TASK_ID to it); empty means every pending sample.
+    """
+    try:
+        return [int(token) for token in argv]
+    except ValueError:
+        raise SystemExit(
+            f"run_protein_campaign: sample indices must be integers, "
+            f"got {argv!r}"
+        )
 
 
 def main():
-    run_campaign(parse_args())
+    run_campaign(read_indices(sys.argv[1:]))
 
 
 if __name__ == "__main__":

@@ -30,7 +30,6 @@ Sobol rows with their 512-campaign Rg values, exercising the full
 pipeline on real data. See ``mean_comparison`` for the outputs.
 """
 
-import io
 import json
 from contextlib import contextmanager
 from pathlib import Path
@@ -40,7 +39,6 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
-import pandas as pd  # noqa: E402
 import torch  # noqa: E402
 
 import bff.bayes.fit as bayes_fit  # noqa: E402
@@ -48,36 +46,19 @@ from bff.bayes.fit import fit_surrogates  # noqa: E402
 from bff.bayes.gaussian_process import LGPCommittee  # noqa: E402
 from bff.io.logs import Logger  # noqa: E402
 from bff.qoi.dataset import QoIDataset  # noqa: E402
-from examples.calvados.fetch_data import RAW, verified_bytes  # noqa: E402
-from examples.calvados_openmm import run_pilot_openmm as rp  # noqa: E402
+from examples.calvados_openmm.sample_points import (  # noqa: E402, F401
+    active_columns,
+    regions,
+    split_dimensions,
+)
+from examples.calvados_openmm.utils import campaign_dir, setting  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
-CAMPAIGN = HERE / "ctd2" / "campaign_ctd2"
-AL20 = HERE / "ctd2" / "campaign_ctd2_al20"
-SEED = 2026
-TEST_FRACTION = 0.2
-N_HYPER_MAX = 80
-MEAN_SPECS = ("data", "linear")
-N_DIMS_SPLIT = 3
 
-
-def active_columns(parameter_names, protein_id=None):
-    """Indices of the 20-column parameter list that the protein samples.
-
-    The campaign varies only the residue types present in the sequence
-    (e.g. 12 of 20 for CTD2); the rest are pinned at the optimized
-    values in every row and are dropped before fitting.
-    """
-    residues = pd.read_csv(io.BytesIO(verified_bytes(RAW / "residues.csv")))
-    residues = residues.set_index("one")
-    one_order = sorted(residues.index)
-    sequence, _, _ = rp.type_sequence(protein_id)
-    present = sorted(set(sequence))
-    active = [one_order.index(one) for one in present]
-    names = [parameter_names[index] for index in active]
-    if sorted(names) != sorted(set(names)):
-        raise ValueError(f"duplicate active parameter names for {protein_id}")
-    return active
+CAMPAIGN = campaign_dir()
+SEED = setting("fit", "seed")
+TEST_FRACTION = setting("fit", "test_fraction")
+N_HYPER_MAX = setting("fit", "n_hyper_max")
 
 
 def regression_metrics(observed, predicted):
@@ -111,6 +92,22 @@ class LinearMean:
         return Z @ self.weights
 
 
+class NeuralMean(torch.nn.Module):
+    def __init__(self, x_mean, x_scale, n_outputs):
+        super().__init__()
+        self.register_buffer("x_mean", x_mean)
+        self.register_buffer("x_scale", x_scale)
+        self.net = torch.nn.Sequential(
+            torch.nn.Linear(x_mean.numel(), 16),
+            torch.nn.Tanh(),
+            torch.nn.Linear(16, n_outputs),
+        ).to(x_mean)
+
+    def forward(self, x):
+        standardized = (x.to(self.x_mean) - self.x_mean) / self.x_scale
+        return self.net(standardized).to(x)
+
+
 def linear_mean(X_train, y_train):
     """A least-squares linear prior mean of the (standardized) inputs.
 
@@ -134,6 +131,23 @@ def linear_mean(X_train, y_train):
     return LinearMean(mu, sigma, weights)
 
 
+def neural_mean(X_train, y_train):
+    x_mean = X_train.mean(dim=0)
+    x_scale = X_train.std(dim=0, unbiased=False)
+    x_scale = torch.where(x_scale > 0, x_scale, torch.ones_like(x_scale))
+
+    mean = NeuralMean(x_mean, x_scale, y_train.shape[1])
+    optimizer = torch.optim.AdamW(mean.parameters(), lr=3e-3, weight_decay=1e-2)
+
+    for _ in range(300):
+        optimizer.zero_grad()
+        loss = (mean(X_train) - y_train).square().mean()
+        loss.backward()
+        optimizer.step()
+
+    return mean.eval().requires_grad_(False)
+
+
 @contextmanager
 def patched_build_mean():
     """Route the ``"linear"`` mean spec through :func:`linear_mean`.
@@ -146,6 +160,8 @@ def patched_build_mean():
     def build_mean(spec, X_train, y_train):
         if isinstance(spec, str) and spec == "linear":
             return linear_mean(X_train, y_train)
+        if isinstance(spec, str) and spec == "nn":
+            return neural_mean(X_train, y_train)
         return original(spec, X_train, y_train)
 
     bayes_fit.build_mean = build_mean
@@ -155,283 +171,89 @@ def patched_build_mean():
         bayes_fit.build_mean = original
 
 
-def al20_rows():
-    """The 20 selected Sobol rows and, once available, their new Rg.
-
-    Returns (sobol indices, region labels, Rg values, source tag). With
-    every al20 run complete the Rg comes from the corrected-friction
-    trajectories; otherwise from the 512-campaign values (dry run).
-    """
-    table = pd.read_csv(AL20 / "points.csv")
-    indices = table["sobol_index"].to_numpy()
-    points20 = np.loadtxt(CAMPAIGN / "sobol_points.txt")
-    if points20.shape[0] <= indices.max():
-        raise SystemExit("sobol_points.txt shorter than the selected indices")
-    rg_files = [AL20 / f"vec_{index:03d}" / "rg.txt" for index in indices]
-    if all(path.is_file() for path in rg_files):
-        y = np.array([np.loadtxt(path).mean() for path in rg_files])
-        return indices, table["region"].to_numpy(), y, "al20"
-    dataset = QoIDataset.load(str(CAMPAIGN / "rg_ctd2.pt"))
-    y = np.asarray(dataset.y)[indices, 0]
-    return indices, table["region"].to_numpy(), y, "dry_run_512"
+def check_training_rows(model, expected, *, context):
+    """Compare complete lambda vectors, allowing a different sample order."""
+    actual = model.members[0].X_train.numpy()
+    np.testing.assert_array_equal(
+        sorted(map(tuple, actual)),
+        sorted(map(tuple, expected)),
+        err_msg=f"{context}: GP training rows differ from the expected split",
+    )
 
 
 def fit_loo(x, y, y_ref, names, spec, out_dir):
-    """Leave-one-out predictions of one mean spec over the 20 rows.
-
-    Mirrors the loso row-reordering trick: fit_surrogates
-    picks its test split at seeded positions, so each held-out row is
-    moved to the first test position; an assertion per fold verifies
-    the training set is the exact complement.
-    """
+    """Return one held-out prediction and set of length scales per sample."""
     n = len(x)
-    perm = torch.randperm(n, generator=torch.Generator().manual_seed(SEED)).numpy()
+    if n < 2:
+        raise ValueError("fit_loo requires at least two samples")
+
+    generator = torch.Generator().manual_seed(SEED)
+    perm = torch.randperm(n, generator=generator).numpy()
+    indices = np.arange(n)
     predictions = np.empty(n)
     lengthscales = []
-    for held in range(n):
+
+    for held in indices:
+        train = indices[indices != held]
+
+        # Place the omitted row at BFF's first seeded test position.
         order = np.empty(n, dtype=int)
-        order[perm[:1]] = held
-        order[perm[1:]] = [i for i in range(n) if i != held]
+        order[perm] = np.concatenate(([held], train))
         dataset = QoIDataset(
             name=f"rg_ctd2_loo_{spec}",
             X=x[order],
             y=y[order],
             y_ref=y_ref,
             parameter_names=tuple(names),
-            sample_ids=tuple(f"loo_{i:03d}" for i in range(n)),
-            metadata={"mean_spec": spec, "loo_holdout": held},
+            sample_ids=tuple(f"loo_{i:03d}" for i in order),
+            metadata={"mean_spec": spec, "loo_holdout": int(held)},
         )
-        torch.manual_seed(SEED)
+
         logger = Logger(
             "fit-lgp", str(out_dir / f"loo_{spec}.log"),
             mode="w" if held == 0 else "a",
         )
-        model = fit_surrogates(
-            [dataset],
-            model_paths={dataset.name: out_dir / f"loo_{spec}_fold{held:02d}.lgp"},
-            means={dataset.name: spec},
-            reuse_models=False,
-            n_hyper_max=N_HYPER_MAX,
-            committee_size=1,
-            test_fraction=1 / n,
-            logger=logger,
-            max_iter=500,
-        )[dataset.name]
-        np.testing.assert_array_equal(
-            np.sort(model.members[0].X_train.numpy().tolist()),
-            np.sort(np.delete(x, held, axis=0).tolist()),
-        )
-        predictions[held] = model.predict(
-            torch.tensor(x[held][None, :])
-        ).numpy()[0, 0]
+
+        model_path = out_dir / f"loo_{spec}_fold{held:02d}.lgp"
+        torch.manual_seed(SEED)
+        with patched_build_mean():
+            model = fit_surrogates(
+                [dataset],
+                model_paths={dataset.name: model_path},
+                means={dataset.name: spec},
+                reuse_models=False,
+                n_hyper_max=N_HYPER_MAX,
+                committee_size=1,
+                test_fraction=1 / n,
+                logger=logger,
+                max_iter=500,
+            )[dataset.name]
+
+        check_training_rows(model, x[train], context=f"fit_loo row {held}")
+        predictions[held] = model.predict(torch.as_tensor(x[[held]])).item()
         lengthscales.append(model.members[0].hyperparameters["lengthscales"])
         print(
             f"  {spec} fold {held + 1}/{n}: predicted "
-            f"{predictions[held]:.4f} nm (observed {float(y[held, 0]):.4f})",
+            f"{predictions[held]:.4f} nm (observed {y[held, 0]:.4f})",
             flush=True,
         )
+
     return predictions, np.asarray(lengthscales)
 
 
-def mean_comparison():
-    """LOO comparison of the constant and linear prior means.
-
-    Writes loo_predictions.csv, mean_comparison.json (pooled metrics and
-    per-fold lengthscale summaries), and mean_comparison.png under
-    campaign_ctd2_al20/mean_loo (real al20 Rg) or
-    campaign_ctd2/mean_loo_dry (512-campaign values, dry run).
-    """
-    torch.set_num_threads(4)
-    indices, regions, y, source = al20_rows()
-    points20 = np.loadtxt(CAMPAIGN / "sobol_points.txt")
-    dataset = QoIDataset.load(str(CAMPAIGN / "rg_ctd2.pt"))
-    active = active_columns(dataset.parameter_names)
-    x = points20[indices][:, active]
-    y_ref = dataset.y_ref
-    out_dir = (
-        AL20 / "mean_loo" if source == "al20" else CAMPAIGN / "mean_loo_dry"
-    )
-    out_dir.mkdir(parents=True, exist_ok=True)
-    print(
-        f"mean comparison over {len(indices)} rows ({source}); "
-        f"outputs in {out_dir}",
-        flush=True,
-    )
-
-    predictions, lengthscales = {}, {}
-    active_names = [dataset.parameter_names[i] for i in active]
-    with patched_build_mean():
-        for spec in MEAN_SPECS:
-            predictions[spec], lengthscales[spec] = fit_loo(
-                x, y[:, None], y_ref, active_names, spec, out_dir
-            )
-
-    metrics = {
-        spec: regression_metrics(y, predictions[spec]) for spec in MEAN_SPECS
-    }
-    table = pd.DataFrame(
-        {
-            "sobol_index": indices,
-            "region": regions,
-            "observed_rg_nm": y,
-            **{
-                f"predicted_{spec}_nm": predictions[spec]
-                for spec in MEAN_SPECS
-            },
-        }
-    )
-    table.to_csv(out_dir / "loo_predictions.csv", index=False)
-
-    report = {
-        "source": source,
-        "n_points": len(indices),
-        "sobol_indices": indices.tolist(),
-        "loo_metrics": metrics,
-        "lengthscales_mean": {
-            spec: {
-                name: float(value)
-                for name, value in zip(
-                    active_names, lengthscales[spec].mean(axis=0)
-                )
-            }
-            for spec in MEAN_SPECS
-        },
-        "lengthscales_std": {
-            spec: {
-                name: float(value)
-                for name, value in zip(
-                    active_names, lengthscales[spec].std(axis=0)
-                )
-            }
-            for spec in MEAN_SPECS
-        },
-        "units": "nm (mass-weighted Rg, mean over simulation frames)",
-    }
-    (out_dir / "mean_comparison.json").write_text(
-        json.dumps(report, indent=2) + "\n"
-    )
-
-    figure, axis = plt.subplots(figsize=(5, 5))
-    markers = {"data": "o", "linear": "s"}
-    for spec in MEAN_SPECS:
-        axis.scatter(
-            y, predictions[spec], s=30, alpha=0.75, marker=markers[spec],
-            label=(
-                f"{spec}: RMSE {metrics[spec]['rmse_nm']:.3f} nm, "
-                f"R2 {metrics[spec]['r2']:.2f}"
-            ),
-        )
-    limits = [
-        min(y.min(), min(predictions[s].min() for s in MEAN_SPECS)) - 0.05,
-        max(y.max(), max(predictions[s].max() for s in MEAN_SPECS)) + 0.05,
-    ]
-    axis.plot(limits, limits, "k--", linewidth=1)
-    axis.set_xlim(limits)
-    axis.set_ylim(limits)
-    axis.set_xlabel("observed mean Rg (nm)")
-    axis.set_ylabel("LOO predicted mean Rg (nm)")
-    axis.set_title(f"CTD2 20-point LOO ({source})")
-    axis.legend(fontsize=8, loc="upper left")
-    figure.tight_layout()
-    figure.savefig(out_dir / "mean_comparison.png", dpi=160)
-
-    for spec in MEAN_SPECS:
-        block = metrics[spec]
-        print(
-            f"{spec}: RMSE {block['rmse_nm']:.4f} nm, "
-            f"MAE {block['mae_nm']:.4f} nm, R2 {block['r2']:.3f}, "
-            f"max err {block['max_abs_error_nm']:.4f} nm"
-        )
-    print(f"outputs in {out_dir}", flush=True)
-
-
-LOSO = CAMPAIGN / "loso"
-
-
-def split_dimensions(x12, names, plot_path=None, y=None):
-    """The N_DIMS_SPLIT active dimensions most correlated with mean Rg.
-
-    Returns the indices of the top dimensions and the ranking of every
-    active lambda as (name, correlation) pairs, largest |correlation|
-    first. With ``plot_path``, also writes the bar chart of all
-    correlations with the region-split dimensions highlighted. ``y``
-    defaults to the 512-campaign mean Rg; merged datasets pass their own
-    column so the correlations match the folded data.
-    """
-    if y is None:
-        y = QoIDataset.load(str(CAMPAIGN / "rg_ctd2.pt")).y[:, 0]
-    y = np.asarray(y, dtype=float)
-    correlations = np.array(
-        [np.corrcoef(x12[:, c], y)[0, 1] for c in range(x12.shape[1])]
-    )
-    order = np.argsort(-np.abs(correlations))
-    ranking = [(names[i], float(correlations[i])) for i in order]
-    if plot_path is not None:
-        figure, axis = plt.subplots(figsize=(6.5, 4.8))
-        colors = [
-            "tab:red" if rank < N_DIMS_SPLIT else "tab:blue"
-            for rank in range(len(order))
-        ]
-        bars = axis.barh(
-            range(len(order)), correlations[order], color=colors, height=0.7
-        )
-        axis.set_yticks(range(len(order)))
-        axis.set_yticklabels([name for name, _ in ranking])
-        axis.invert_yaxis()
-        axis.axvline(0, color="black", linewidth=0.8)
-        axis.set_xlabel("Pearson correlation with mean Rg (512 samples)")
-        axis.set_title(
-            "Active lambdas vs mean Rg\n(red = region-split dimensions)"
-        )
-        for bar, value in zip(bars, correlations[order]):
-            offset = -0.02 if value < 0 else 0.02
-            axis.text(
-                value + offset, bar.get_y() + bar.get_height() / 2,
-                f"{value:+.2f}", va="center",
-                ha="right" if value < 0 else "left", fontsize=8,
-            )
-        axis.set_xlim(
-            min(correlations.min(), 0) * 1.15,
-            max(correlations.max(), 0) * 1.15,
-        )
-        figure.tight_layout()
-        figure.savefig(plot_path, dpi=160)
-        plt.close(figure)
-        print(f"split-dimension plot: {plot_path}", flush=True)
-    return order[:N_DIMS_SPLIT], ranking
-
-
-def regions(x12, dimensions, medians=None):
-    """Eight binary region labels from median splits of the given dims.
-
-    ``medians`` fixes the split points (shape ``(n_dims,)``), e.g. the
-    512-campaign medians when labeling points outside that design;
-    otherwise the medians of ``x12`` itself.
-    """
-    labels = np.zeros(len(x12), dtype=int)
-    for bit, dim in enumerate(dimensions):
-        median = np.median(x12[:, dim]) if medians is None else medians[bit]
-        labels |= (x12[:, dim] > median).astype(int) << bit
-    return labels
-
-
-def record_fold(fold, model, holdout, x12, y, rows, pooled_obs, pooled_pred):
+def record_fold(fold, model, holdout, x, y, *, loso_dir):
     """Verify, predict, and log one fold; appends to the pooled lists."""
-    expected_train = np.setdiff1d(np.arange(len(x12)), holdout)
-    np.testing.assert_array_equal(
-        np.sort(model.members[0].X_train.numpy().tolist()),
-        np.sort(x12[expected_train].tolist()),
-    )
-    predicted = model.predict(torch.tensor(x12[holdout])).numpy()[:, 0]
+    train = np.setdiff1d(np.arange(len(x)), holdout)
+    check_training_rows(model, x[train], context=f"run_folds fold {fold}")
+
     observed = y[holdout]
+    predicted = model.predict(torch.as_tensor(x[holdout])).numpy()[:, 0]
     metrics = regression_metrics(observed, predicted)
-    metrics.update(fold=fold, n_holdout=int(len(holdout)))
-    rows.append(metrics)
-    pooled_obs.append(observed)
-    pooled_pred.append(predicted)
+    metrics.update(fold=fold, n_holdout=len(holdout))
+
     np.savetxt(
-        LOSO / f"fold{fold}_predictions.csv",
-        np.column_stack([holdout, observed, predicted]),
+        loso_dir / f"fold{fold}_predictions.csv",
+        np.column_stack((holdout, observed, predicted)),
         delimiter=",",
         header="sample_index,observed_rg_nm,predicted_rg_nm",
         comments="",
@@ -442,199 +264,185 @@ def record_fold(fold, model, holdout, x12, y, rows, pooled_obs, pooled_pred):
         f"R2 {metrics['r2']:.3f}, max {metrics['max_abs_error_nm']:.4f} nm",
         flush=True,
     )
+    return metrics, observed, predicted
 
 
 def run_folds(first, last, collect=False, dataset_path=None, out_name=None):
     """The LOSO machinery; ``main()`` parses argv into these arguments."""
-    global LOSO
-    LOSO = CAMPAIGN / (out_name or "loso")
-    LOSO.mkdir(parents=True, exist_ok=True)
+    loso_dir = CAMPAIGN / (out_name or "loso")
+    loso_dir.mkdir(parents=True, exist_ok=True)
 
-    dataset = QoIDataset.load(
-        str(dataset_path or (CAMPAIGN / "rg_ctd2.pt"))
-    )
-    active = active_columns(dataset.parameter_names)
+    protein = setting("campaign", "protein")
+    mean_spec = setting("fit", "mean_spec")
+    dataset = QoIDataset.load(str(dataset_path or (CAMPAIGN / "rg_ctd2.pt")))
+
+    active = active_columns(dataset.parameter_names, protein)
+    names = tuple(dataset.parameter_names[i] for i in active)
     # Choosing only the active columns based one the paremeter names in QoI dataset.
-    x12 = dataset.X[:, active]
+    x = dataset.X[:, active]
     y = dataset.y[:, 0]
-    names = [dataset.parameter_names[i] for i in active]
 
     # Returns which of lambdas for the active parameters has the largest correlation with the mean (Rg)
     # Rg averaged over all 50,000 simulation frames.
     dims, ranking = split_dimensions(
-        x12, names, LOSO / "split_dimensions.png", y
-    )
-    labels = regions(x12, dims)
-    counts = np.bincount(labels)
-    print(
-        f"split dims: {ranking[:N_DIMS_SPLIT]} | "
-        f"region sizes: {counts.tolist()}",
-        flush=True,
-    )
-    assert len(set(labels.tolist())) == 8
-    assert counts.min() >= 32, "unbalanced regions"
+        x, names, y=y, plot=loso_dir / "split_dimensions.png")
+    labels = regions(x, dims)
+    counts = np.bincount(labels, minlength=8)
 
-    n = len(x12)
+    if len(dims) != 3 or len(counts) != 8 or counts.min() < 32:
+        raise ValueError(f"Expected eight regions with at least 32 points: {counts}")
+
+    print(f"Split lambdas: {ranking[:len(dims)]}")
+    print(f"Region sizes: {counts.tolist()}")
+
+    n = len(x)
     # fit_surrogates' internal test positions under the shared seed
-    perm = torch.randperm(n, generator=torch.Generator().manual_seed(SEED)).numpy()
+    generator = torch.Generator().manual_seed(SEED)
+    perm = torch.randperm(n, generator=generator).numpy()
 
     rows = []
-    pooled_obs, pooled_pred = [], [] # Pooled observations and predictions on each heldout region.
+    pooled_obs = [] # Pooled observations
+    pooled_pred = [] # Pooled predictions on each heldout region.
+
     for fold in range(first, last):
-        holdout = np.where(labels == fold)[0]
-        fold_size = len(holdout)
-        fraction = fold_size / n  # regions are unbalanced for merged datasets
+        holdout = np.flatnonzero(labels == fold)
+        model_path = loso_dir / f"fold{fold}.lgp"
+
         if collect:
-            model = LGPCommittee.load(str(LOSO / f"fold{fold}.lgp"))
-        else: #training a GP
+            model = LGPCommittee.load(str(model_path))
+        else:
+            # training a GP
             # row order: held-out samples at the internal split's test positions
-            order = np.empty(n, dtype=int) # Order the dataset such that the first 64 samples are test
-            order[perm[:fold_size]] = holdout
-            rest = [i for i in np.where(labels != fold)[0]] # rest is training.
-            order[perm[fold_size:]] = rest
+            train = np.flatnonzero(labels != fold)
+
+            # Put the held-out region at BFF's seeded test positions.
+            order = np.empty(n, dtype=int)
+            order[perm] = np.concatenate((holdout, train))
 
             trimmed = QoIDataset(
                 name="rg_ctd2_loso",
-                X=x12[order],
+                X=x[order],
                 y=dataset.y[order],
                 y_ref=dataset.y_ref,
                 nuisance=dataset.nuisance,
                 labels=dataset.labels,
-                parameter_names=tuple(names),
-                sample_ids=dataset.sample_ids,
+                parameter_names=names,
+                sample_ids=(
+                    tuple(dataset.sample_ids[i] for i in order)
+                    if dataset.sample_ids is not None
+                    else None
+                ),
                 metadata={**dataset.metadata, "loso_fold": fold},
             )
+
+            logger = Logger("fit-lgp", str(loso_dir / f"fold{fold}.log"), mode="w")
+            # BFF truncates n * test_fraction to an integer.
+            fraction = float(np.nextafter(len(holdout) / n, 1.0))
             torch.manual_seed(SEED)
-            logger = Logger("fit-lgp", str(LOSO / f"fold{fold}.log"), mode="w")
-            model = fit_surrogates(
-                [trimmed],
-                model_paths={"rg_ctd2_loso": LOSO / f"fold{fold}.lgp"},
-                reuse_models=False,
-                n_hyper_max=N_HYPER_MAX,
-                committee_size=1,
-                test_fraction=fraction,
-                logger=logger,
-                max_iter=500,
-            )["rg_ctd2_loso"]
-        record_fold(fold, model, holdout, x12, y, rows, pooled_obs, pooled_pred)
+            with patched_build_mean():
+                model = fit_surrogates(
+                    [trimmed],
+                    model_paths={trimmed.name: model_path},
+                    means={trimmed.name: mean_spec},
+                    reuse_models=False,
+                    n_hyper_max=N_HYPER_MAX,
+                    committee_size=1,
+                    test_fraction=fraction,
+                    logger=logger,
+                    max_iter=500,
+                )[trimmed.name]
+
+        metrics, observed, predicted = record_fold(
+            fold, model, holdout, x, y, loso_dir=loso_dir
+        )
+        rows.append(metrics)
+        pooled_obs.append(observed)
+        pooled_pred.append(predicted)
 
     # Only write metrics over all 8 folds.
-    if last - first == 8:
-        pooled_obs = np.concatenate(pooled_obs)
-        pooled_pred = np.concatenate(pooled_pred)
-        pooled = regression_metrics(pooled_obs, pooled_pred)
-        random_split = json.loads((CAMPAIGN / "fit8020" / "metrics.json").read_text())
-        report = {
-            "split_dimensions": [name for name, _ in ranking[:N_DIMS_SPLIT]],
-            "split_correlations": ranking[:N_DIMS_SPLIT],
-            "region_sizes": counts.tolist(),
-            "folds": rows,
-            "pooled_loso": pooled,
-            "random_8020": random_split["test"],
-        }
-        (LOSO / "metrics.json").write_text(json.dumps(report, indent=2) + "\n")
-        np.savetxt(
-            LOSO / "loso_predictions.csv",
-            np.column_stack([np.concatenate(
-                [np.where(labels == fold)[0] for fold in range(8)]), pooled_obs, pooled_pred]),
-            delimiter=",",
-            header="sample_index,observed_rg_nm,predicted_rg_nm",
-            comments="",
-            fmt=["%d", "%.4f", "%.4f"],
-        )
-        print(
-            f"pooled LOSO: RMSE {pooled['rmse_nm']:.4f} nm, "
-            f"R2 {pooled['r2']:.3f} vs random 80/20: "
-            f"RMSE {random_split['test']['rmse_nm']:.4f} nm, "
-            f"R2 {random_split['test']['r2']:.3f}",
-            flush=True,
-        )
-
-
-def parse_args():
-    """Mode, held-out fraction, prior mean, and LOSO options."""
-    import argparse
-
-    parser = argparse.ArgumentParser(
-        description="Fit the CTD2 12-D Rg surrogate to the 512-sample "
-                    "campaign, compare prior means ('means'), or run the "
-                    "leave-one-region extrapolation test ('loso').",
-    )
-    parser.add_argument(
-        "mode", nargs="?", default="fit", choices=("fit", "means", "loso"),
-        help="'fit' fits one GP (default); 'means' compares the constant "
-             "and linear prior means by leave-one-out over 20 points; "
-             "'loso' evaluates a surrogate on the eight median-split "
-             "regions (train on seven, predict the held-out one)",
-    )
-    parser.add_argument(
-        "--test-fraction", type=float, default=TEST_FRACTION,
-        help=f"held-out fraction of the 512 samples for 'fit' "
-             f"(default {TEST_FRACTION}; 0.1 = 90/10)",
-    )
-    parser.add_argument(
-        "--mean", default="data", choices=MEAN_SPECS,
-        help="prior mean for 'fit': 'data' (constant training mean, "
-             "default) or 'linear' (least-squares linear mean of the "
-             "active lambdas)",
-    )
-    parser.add_argument(
-        "loso_folds", nargs="*", type=int, help=argparse.SUPPRESS,
-    )
-    parser.add_argument(
-        "--collect", action="store_true",
-        help="loso: rebuild the reports from the saved fold models",
-    )
-    parser.add_argument(
-        "--dataset", default=None,
-        help="loso: QoIDataset to fold (default: ctd2/campaign_ctd2/rg_ctd2.pt)",
-    )
-    parser.add_argument(
-        "--out", default=None,
-        help="loso: output directory name under CAMPAIGN (default: loso)",
-    )
-    args = parser.parse_args()
-    if args.mode == "loso" and args.loso_folds and len(args.loso_folds) != 2:
-        parser.error("loso folds must be 'first last' or empty")
-    if args.mode == "loso" and args.collect and args.loso_folds:
-        parser.error("--collect takes no fold range")
-    return args
-
-
-def main():
-    args = parse_args()
-    if args.mode == "means":
-        mean_comparison()
+    if (first, last) != (0, 8):
         return
-    if args.mode == "loso":
-        first, last = args.loso_folds or [0, 8]
-        run_folds(first, last, args.collect, args.dataset, args.out)
-        return
-    fraction = args.test_fraction
-    mean_spec = args.mean
-    tag = f"{int(round((1 - fraction) * 100)):02d}{int(round(fraction * 100)):02d}"
+
+    observed = np.concatenate(pooled_obs)
+    predicted = np.concatenate(pooled_pred)
+    sample_indices = np.concatenate(
+        [np.flatnonzero(labels == fold) for fold in range(8)]
+    )
+    pooled = regression_metrics(observed, predicted)
+
+    report = {
+        "split_dimensions": [name for name, _ in ranking[:len(dims)]],
+        "split_correlations": ranking[:len(dims)],
+        "region_sizes": counts.tolist(),
+        "folds": rows,
+        "pooled_loso": pooled,
+    }
+
+    (loso_dir / "metrics.json").write_text(json.dumps(report, indent=2) + "\n")
+
+    np.savetxt(
+        loso_dir / "loso_predictions.csv",
+        np.column_stack((sample_indices, observed, predicted)),
+        delimiter=",",
+        header="sample_index,observed_rg_nm,predicted_rg_nm",
+        comments="",
+        fmt=["%d", "%.4f", "%.4f"],
+    )
+
+    print(f"pooled LOSO RMSE {pooled['rmse_nm']:.4f} nm")
+
+def run_loso_from_settings():
+    first = setting("fit", "loso", "first_fold")
+    stop = setting("fit", "loso", "stop_fold")
+    collect = setting("fit", "loso", "collect")
+    dataset = setting("fit", "loso", "dataset")
+    out_name = setting("fit", "loso", "out_name")
+    if not 0 <= first < stop <= 8:
+        raise SystemExit(
+            "settings.yaml: fit.loso requires 0 <= first_fold < stop_fold <= 8"
+        )
+    if collect and (first, stop) != (0, 8):
+        raise SystemExit(
+            "settings.yaml: fit.loso.collect requires all eight folds"
+        )
+    run_folds(first,
+              stop,
+              collect=collect,
+              dataset_path=HERE / dataset if dataset is not None else None,
+              out_name=out_name
+    )
+
+def run_holdout_fit():
+    fraction = setting("fit", "test_fraction")
+    mean_spec = setting("fit", "mean_spec")
+    protein = setting("campaign", "protein")
+
+    train_pct = round((1 - fraction) * 100)
+    test_pct = round(fraction * 100)
+    tag = f"{train_pct:02d}{test_pct:02d}"
     if mean_spec != "data":
         tag = f"{tag}_{mean_spec}"
+
     fit_dir = CAMPAIGN / f"fit{tag}"
     torch.set_num_threads(4)
     fit_dir.mkdir(parents=True, exist_ok=True)
+
     dataset = QoIDataset.load(str(CAMPAIGN / "rg_ctd2.pt"))
     n = dataset.n_samples
-    active = active_columns(dataset.parameter_names)
+    active = active_columns(dataset.parameter_names, protein)
+    active_names = tuple(dataset.parameter_names[i] for i in active)
+    x = dataset.X[:, active]
+    y = dataset.y[:, 0]
+
     print(f"dataset: {n} samples, {len(active)}/20 active parameters")
     if n != 512:
         print(f"warning: expected 512 samples, got {n}")
-
-    x = dataset.X[:, active]
-    y = dataset.y[:, 0]
 
     indices = torch.randperm(n, generator=torch.Generator().manual_seed(SEED))
     n_test = int(n * fraction)
     test_indices = indices[:n_test].numpy()
     train_indices = indices[n_test:].numpy()
 
-    # A trimmed dataset in the 12 active columns keeps the fit and the
-    # saved model consistent with the parameters that actually vary.
     trimmed = QoIDataset(
         name=dataset.name,
         X=x,
@@ -642,9 +450,7 @@ def main():
         y_ref=dataset.y_ref,
         nuisance=dataset.nuisance,
         labels=dataset.labels,
-        parameter_names=tuple(
-            dataset.parameter_names[index] for index in active
-        ),
+        parameter_names=active_names,
         sample_ids=dataset.sample_ids,
         metadata={
             **dataset.metadata,
@@ -659,44 +465,42 @@ def main():
     with patched_build_mean():
         model = fit_surrogates(
             [trimmed],
-            model_paths={"rg_ctd2": fit_dir / "rg_ctd2_12d.lgp"},
-            means={"rg_ctd2": mean_spec},
+            model_paths={trimmed.name: fit_dir / "rg_ctd2_12d.lgp"},
+            means={trimmed.name: mean_spec},
             reuse_models=False,
             n_hyper_max=N_HYPER_MAX,
             committee_size=1,
             test_fraction=fraction,
             logger=logger,
             max_iter=500,
-        )["rg_ctd2"]
+        )[trimmed.name]
 
     np.testing.assert_array_equal(
         model.members[0].X_train.numpy(), x[train_indices]
     )
-    predicted = model.predict(torch.tensor(x[test_indices])).numpy()[:, 0]
     observed = y[test_indices]
+    predicted = model.predict(torch.tensor(x[test_indices])).numpy()[:, 0]
     baseline = np.full_like(observed, y[train_indices].mean())
     metrics = {
         "seed": SEED,
         "mean_spec": mean_spec,
-        "train_samples": int(len(train_indices)),
-        "test_samples": int(len(test_indices)),
-        "active_parameters": [
-            dataset.parameter_names[index] for index in active
-        ],
+        "train_samples": len(train_indices),
+        "test_samples": len(test_indices),
+        "active_parameters": list(active_names),
         "n_hyper_max": N_HYPER_MAX,
         "test": regression_metrics(observed, predicted),
         "baseline_train_mean": regression_metrics(observed, baseline),
         "units": "nm (mass-weighted Rg, mean over simulation frames, 500 ns)",
     }
-    for name, block in (
-        ("GP", metrics["test"]),
-        ("training-mean baseline", metrics["baseline_train_mean"]),
-    ):
+
+    for name, key in (("GP", "test"), ("training-mean baseline", "baseline_train_mean")):
+        block = metrics[key]
         print(
             f"{name}: RMSE {block['rmse_nm']:.4f} nm, "
             f"MAE {block['mae_nm']:.4f} nm, R2 {block['r2']:.3f}, "
             f"max err {block['max_abs_error_nm']:.4f} nm"
         )
+
     (fit_dir / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
     np.savetxt(
         fit_dir / "test_predictions.csv",
@@ -706,23 +510,39 @@ def main():
         comments="",
         fmt=["%d", "%.4f", "%.4f"],
     )
+
     figure, axis = plt.subplots(figsize=(5, 5))
     axis.scatter(observed, predicted, s=25, alpha=0.7)
-    limits = [min(observed.min(), predicted.min()) - 0.05,
-              max(observed.max(), predicted.max()) + 0.05]
+    limits = [
+        min(observed.min(), predicted.min()) - 0.05,
+        max(observed.max(), predicted.max()) + 0.05,
+    ]
     axis.plot(limits, limits, "k--", linewidth=1)
     axis.set_xlim(limits)
     axis.set_ylim(limits)
     axis.set_xlabel("observed mean Rg (nm)")
     axis.set_ylabel("predicted mean Rg (nm)")
     axis.set_title(
-        f"CTD2 held-out ({int(fraction * 100)}%, mean {mean_spec}): "
+        f"CTD2 held-out ({test_pct}%, mean {mean_spec}): "
         f"RMSE {metrics['test']['rmse_nm']:.3f} nm, "
         f"R2 = {metrics['test']['r2']:.2f}"
     )
     figure.tight_layout()
     figure.savefig(fit_dir / f"held_out_predictions_{tag}.png", dpi=160)
+    plt.close(figure)
     print(f"outputs in {fit_dir}")
+
+
+def main():
+    mode = setting('fit', 'mode')
+    if mode == "loso":
+        run_loso_from_settings()
+    elif mode == "fit":
+        run_holdout_fit()
+    else:
+        raise SystemExit(
+            f"settings.yaml: invalid fit.mode {mode}. Expected 'fit' or 'loso'."
+        )
 
 
 if __name__ == "__main__":

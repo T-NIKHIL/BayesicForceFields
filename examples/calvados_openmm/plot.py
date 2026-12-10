@@ -57,6 +57,39 @@ def metrics(observed, predicted):
         "max_abs_error": float(np.max(np.abs(residual))),
     }
 
+def plot_split_dimensions(plot_path, correlations, order, ranking, n_dims):
+    """The correlation bar chart; split dimensions highlighted."""
+    figure, axis = plt.subplots(figsize=(6.5, 4.8))
+    colors = [
+        "tab:red" if rank < n_dims else "tab:blue"
+        for rank in range(len(order))
+    ]
+    bars = axis.barh(
+        range(len(order)), correlations[order], color=colors, height=0.7
+    )
+    axis.set_yticks(range(len(order)))
+    axis.set_yticklabels([name for name, _ in ranking])
+    axis.invert_yaxis()
+    axis.axvline(0, color="black", linewidth=0.8)
+    axis.set_xlabel("Pearson correlation with mean Rg (512 samples)")
+    axis.set_title(
+        "Active lambdas vs mean Rg\n(red = region-split dimensions)"
+    )
+    for bar, value in zip(bars, correlations[order]):
+        offset = -0.02 if value < 0 else 0.02
+        axis.text(
+            value + offset, bar.get_y() + bar.get_height() / 2,
+            f"{value:+.2f}", va="center",
+            ha="right" if value < 0 else "left", fontsize=8,
+        )
+    axis.set_xlim(
+        min(correlations.min(), 0) * 1.15,
+        max(correlations.max(), 0) * 1.15,
+    )
+    figure.tight_layout()
+    figure.savefig(plot_path, dpi=160)
+    plt.close(figure)
+    print(f"split-dimension plot: {plot_path}", flush=True)
 
 def parity_plot(
     observed,

@@ -40,41 +40,39 @@ Run from the repository root:
     python -m examples.calvados_openmm.run_pilot_openmm
 """
 
-from pathlib import Path
 import io
 import math
+from pathlib import Path
 
 import numpy as np
-import pandas as pd
-
 import openmm as mm
 import openmm.app as app
 import openmm.unit as unit
+import pandas as pd
 
-from examples.calvados_openmm.build_pilot import pair_table
 from examples.calvados.fetch_data import RAW, verified_bytes
+from examples.calvados_openmm.build_pilot import pair_table
+from examples.calvados_openmm.utils import setting
 
-PROTEIN_ID = 'CTD2'
-
-# c2_rg.csv ids that differ from the M1_24 snapshot naming.
-PROTEIN_ALIASES = {'aSyn': 'aSyn140'}
+PROTEIN_ID = setting("proteins", "default")
+PROTEIN_ALIASES = setting("proteins", "aliases")
 
 HERE = Path(__file__).resolve().parent
 OUT = HERE / "pilot_openmm"
 LAMBDA_COLUMN = "lambdas"     # 'lambdas' = optimized; 'lambdas_0' = M1 start
-SEED = 2026
+SEED = setting("md", "seed")
 RUN_SINGLE_POINT_CHECK = False
 
 # Simulation parameters
-EPS_HI = 4.184 * 0.2          # kJ/mol, lj_eps
-R_AH = 2.4                    # nm, Ashbaugh-Hatch cutoff (mode='shift')
-R_YK = 4.0                    # nm, Yukawa cutoff (mode='shift')
-BOND_K = 8033.0               # kJ/mol/nm^2
-BOND_R0 = 0.38                # nm
-FRICTION_COEFF = 0.01         # ps^-1
-DT = 0.01                     # ps (Using Langevin Middle Integrator so 5 fs; 2024 paper has 10 fs)
-TABLE_STEP = 0.002            # nm, user-table grid spacing
-TABLE_MAX = 5.0               # nm, table range: must cover rvdw + 1
+EPS_HI = 4.184 * setting("forcefield", "eps_hi_kcal_mol")  # kJ/mol, lj_eps
+R_AH = setting("forcefield", "ah_cutoff_nm")      # nm, AH cutoff (mode='shift')
+R_YK = setting("forcefield", "yukawa_cutoff_nm")  # nm, Yukawa cutoff (mode='shift')
+BOND_K = setting("forcefield", "bond_k_kj_mol_nm2")  # kJ/mol/nm^2
+BOND_R0 = setting("forcefield", "bond_r0_nm")     # nm
+FRICTION_COEFF = setting("md", "friction_ps")     # ps^-1
+DT = setting("md", "dt_ps")                       # ps; equilibration at DT/2
+TABLE_STEP = setting("forcefield", "table_step_nm")  # nm, user-table grid spacing
+TABLE_MAX = setting("forcefield", "table_max_nm")  # table range: must cover rvdw + 1
 # Conditions (temp, ionic, pH) are per-protein: read from the protein's
 # c2_rg.csv row via protein_conditions(); Hst5's row matches the upstream
 # analyse.py values (293 K, 0.15 M, pH 7.5).
@@ -82,11 +80,11 @@ TABLE_MAX = 5.0               # nm, table range: must cover rvdw + 1
 # then 500 ns production at dt 0.01, frames every 10 ps.
 # Equilibration 50 ns = 50_000 ps / 0.005 ps = 10_000_000 steps.
 # Production 500 ns = 500_000 ps / 0.01 ps = 50_000_000 steps.
-EQUIL_STEPS = 10_000_000      # 50 ns at dt 0.005
-PROD_STEPS = 50_000_000       # 500 ns at dt 0.01
-REPORT_INTERVAL = 1_000       # steps between trajectory frames = 10 ps at dt 0.01
-CHECKPOINT_INTERVAL = 500_000 # steps between context checkpoints (~40 s on OpenCL)
-PROGRESS_INTERVAL = 50_000    # steps between progress prints (~5 s on OpenCL; user-tunable)
+EQUIL_STEPS = setting("md", "equil_steps")      # 50 ns at dt 0.005
+PROD_STEPS = setting("md", "prod_steps")        # 500 ns at dt 0.01
+REPORT_INTERVAL = setting("md", "report_interval")
+CHECKPOINT_INTERVAL = setting("md", "checkpoint_interval")
+PROGRESS_INTERVAL = setting("md", "progress_interval")
 
 # The whole pair physics, evaluated by OpenMM per pair. OpenMM takes one
 # flat expression, so the algebra is assembled from named pieces: sigma_ij
@@ -99,8 +97,10 @@ _SR6 = f"({_SIGMA}/r)^6"
 _LJ = f"(4*epsilon*({_SR6}*{_SR6} - {_SR6}))"
 _WCA = f"({_LJ} + epsilon*(1 - {_LAMBDA}))"
 _ATT = f"({_LAMBDA}*{_LJ})"
-# step is a heaviside function. If r<=rmin then _WCA else _ATT
-_AH = f"select(step(1.1224620483093721*{_SIGMA} - r), {_WCA}, {_ATT})"
+# step is a heaviside function. If r <= rmin then _WCA else _ATT, with
+# rmin = RMIN_FACTOR * sigma_ij the LJ minimum (build_pilot.ashbaugh_hatch).
+RMIN_FACTOR = 2 ** (1 / 6)
+_AH = f"select(step({RMIN_FACTOR}*{_SIGMA} - r), {_WCA}, {_ATT})"
 _AH_SHIFT = f"(4*epsilon*{_LAMBDA}*(({_SIGMA}/rc_ah)^12 - ({_SIGMA}/rc_ah)^6))"
 _YK = f"({_QQ}*exp(-kappa*r)/r)"
 _YK_SHIFT = f"({_QQ}*exp(-kappa*rc_yk)/rc_yk)"
@@ -125,9 +125,17 @@ def protein_record(protein_id=None):
     table = pd.read_csv(HERE.parent / "calvados" / "c2_rg.csv")
     hit = table[table.iloc[:, 0] == protein_id]
     if hit.empty:
+        candidates = [
+            known for known in table.iloc[:, 0]
+            if known.lower() == str(protein_id).lower()
+        ]
+        hint = (
+            f" (did you mean {candidates[0]!r}? ids are case-sensitive)"
+            if candidates else ""
+        )
         raise ValueError(
             f"calvados_openmm pilot: protein {protein_id!r} not found in "
-            "examples/calvados/c2_rg.csv"
+            f"examples/calvados/c2_rg.csv{hint}"
         )
     row = hit.iloc[0]
     cycle11 = pd.read_pickle(
@@ -180,7 +188,11 @@ def debye(temperature, ionic):
     vacuum_permittivity = 8.854188 # 10^-12 F/m
     relative_permittivity = fepsw(temperature)
     # Bjerrum length
-    lB = 1.6021766 ** 2 / (4 * math.pi * vacuum_permittivity * relative_permittivity) * 6.022 * 1000 / RT
+    lB = (
+        1.6021766 ** 2
+        / (4 * math.pi * vacuum_permittivity * relative_permittivity)
+        * 6.022 * 1000 / RT
+    )
     # inverse of debye length
     kappa = math.sqrt(8 * math.pi * lB * ionic * 6.022 / 10)
     return kappa, lB, RT
@@ -209,7 +221,7 @@ def extended_residues(residues, terminal):
         row["one"] = name
         row["q"] = row["q"] + spec["dq"]
         row["MW"] = row["MW"] + spec["dm"]
-        # Adjust the 'q' and 'MW' attributes for the first and last bead in the residues table.
+        # Adjust 'q' and 'MW' for the first and last beads.
         table.loc[name] = row
     return table
 
@@ -430,7 +442,8 @@ def main():
     write_pdb(OUT / f"{PROTEIN_ID.lower()}.pdb", records, positions, box)
 
     # Run at half the step size for equilibration
-    # The friction coefficient (gamma) is independent of mass. tau = MW/gamma (or) gamma = MW/tau
+    # The friction coefficient (gamma) is independent of mass.
+    # tau = MW/gamma (or) gamma = MW/tau
     # Tau is the velocity relaxation time which is set to 100 ps for each bead.
     # gamma_HOOMD  = MW/tau (See simulate.py)
     # gamma_openMM = gamma_HOOMD/MW = 1/tau
@@ -524,7 +537,9 @@ def main():
 
     frames_per_block = int(1000 / (REPORT_INTERVAL * DT))  # 100 frames = 1 ns
     n_blocks = len(rg) // frames_per_block
-    means = rg[: n_blocks * frames_per_block].reshape(n_blocks, frames_per_block).mean(axis=1)
+    means = rg[: n_blocks * frames_per_block].reshape(
+        n_blocks, frames_per_block
+    ).mean(axis=1)
     mean, sem = means.mean(), means.std(ddof=1) / np.sqrt(n_blocks)
     exp_rg, exp_err = record[1], record[2]  # tuple: (fasta, exp_rg, exp_err, ...)
     report = [

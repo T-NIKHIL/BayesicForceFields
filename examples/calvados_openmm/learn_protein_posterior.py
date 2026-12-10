@@ -3,8 +3,7 @@
 Samples the posterior of the 12 active CTD2 lambdas (plus a learned log
 noise) against the experimental Rg, with the fitted GP as the forward
 model inside a Gaussian likelihood. The sampler is pyro's NUTS
-(gradient-based Hamiltonian Monte Carlo); bff's own ``learn`` uses an
-adaptive-Gaussian random-walk Metropolis instead.
+(gradient-based Hamiltonian Monte Carlo);
 
 The GP prediction is rebuilt from the saved committee's tensors with
 autograd enabled - ``LGPCommittee.predict`` runs under ``torch.no_grad``,
@@ -13,16 +12,17 @@ alpha form (``bff.bayes.kernels.gaussian_kernel``), and the likelihood
 follows ``bff.bayes.likelihoods``: one effective observation with
 variance ``sigma**2 + tolerance**2``.
 
-Priors follow ``Priors.from_bounds``: normal in the middle of the
-sampled range (``--prior uniform`` switches to uniform) for each
-lambda, and Normal(-2, 2) on the log noise. ``--prior beta`` instead
-loads the independent per-residue Beta priors prepared by
-``examples/calvados/prepare_priors.py`` (method-of-moments fits of the
-70 hydrophobicity scales in ``generated/priors/priors.json``), taking
-the columns of the 12 active CTD2 residues; pyro transforms the
-constrained support to unconstrained space for NUTS internally.
+Priors come from ``examples/calvados_openmm/prepare_priors.py`` and this
+example's ``generated/priors/priors.json``: normal in the middle of the
+sampled range (``posterior.prior: uniform`` switches to uniform) for
+each lambda, and Normal(-2, 2) on the log noise. ``prior: beta``
+loads the independent per-residue Beta priors prepared by that script
+(method-of-moments fits of the 70 hydrophobicity scales in
+``selHPS.csv``), taking the columns of the 12 active CTD2 residues; pyro
+transforms the constrained support to unconstrained space for NUTS
+internally.
 
-``--prior-exponent`` tempers the lambda prior (the calvados paper's
+``prior_exponent`` tempers the lambda prior (the calvados paper's
 PRIOR_EXPONENT, 0.05): the target uses ``prior**e``. The tempered beta
 is exactly Beta(e (a - 1) + 1, e (b - 1) + 1); the tempered normal is
 Normal(center, scale / sqrt(e)); the uniform prior is unchanged. The
@@ -33,16 +33,10 @@ non-default prior is chosen): chain.pt (samples, prior, diagnostics,
 metadata), summary.json (per-lambda mean/std, n_eff, R-hat), and
 marginals.png (posterior histograms with the prior overlaid).
 
-Run from the repository root:
-
-    python -m examples.calvados_openmm.learn_protein_posterior
-    python -m examples.calvados_openmm.learn_protein_posterior \
-        --model examples/calvados_openmm/ctd2/campaign_ctd2/fit8020_linear/rg_ctd2_12d.lgp \
-        --num-warmup 500 --num-samples 1000
-    python -m examples.calvados_openmm.learn_protein_posterior --prior beta
+settings.yaml is the driver: the posterior: section selects the model,
+prior, and sampler lengths; there are no command-line options.
 """
 
-import argparse
 import json
 from pathlib import Path
 
@@ -51,46 +45,48 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
-import torch  # noqa: E402
-
 import pyro  # noqa: E402
 import pyro.distributions as dist  # noqa: E402
+import torch  # noqa: E402
 from pyro.infer import MCMC, NUTS  # noqa: E402
-
-from bff.bayes.gaussian_process import LGPCommittee  # noqa: E402
-from bff.bayes.kernels import gaussian_kernel  # noqa: E402
 
 # Importing the fit module registers LinearMean, which the saved linear
 # models reference in their pickled mean.
 import examples.calvados_openmm.fit_protein_gp  # noqa: E402, F401
+from bff.bayes.gaussian_process import LGPCommittee  # noqa: E402
+from bff.bayes.kernels import gaussian_kernel  # noqa: E402
+from examples.calvados_openmm.prepare_priors import beta_prior_columns, tempered_beta
+from examples.calvados_openmm.utils import campaign_dir, setting  # noqa: E402
 
-HERE = Path(__file__).resolve().parent
-DEFAULT_MODEL = HERE / "ctd2" / "campaign_ctd2" / "fit8020" / "rg_ctd2_12d.lgp"
-LAMBDA_LOW, LAMBDA_HIGH = 0.001, 0.999
-PYRO_SEED = 2026
-BETA_PRIOR_NAME = "independent_beta"
+HERE = Path(__file__).resolve()
+
+LAMBDA_LOW = setting("posterior", "lambda_low")
+LAMBDA_HIGH = setting("posterior", "lambda_high")
+PYRO_SEED = setting("posterior", "seed")
+BETA_PRIOR_NAME = setting("posterior", "beta_prior_name")
 
 
-def beta_prior_columns(lambda_names):
-    """(alpha, beta) of the prepared calvados priors, in ``lambda_names`` order.
+def posterior_model():
+    """The committee .lgp to learn against, from the posterior: section.
 
-    ``lambda_names`` are the model's active "lambda <THREE>" columns; the
-    prepared priors carry all 20 residues, so the needed rows are mapped
-    by name.
+    posterior.model wins (absolute or relative to the example dir);
+    null picks the fit directory of the campaign: <campaign>/
+    fit<NNNN[_mean]>/rg_<protein>_12d.lgp, i.e. the tag run_holdout_fit
+    writes for the current fit.test_fraction and fit.mean_spec.
     """
-    from examples.calvados.prepare_priors import load_priors
-
-    prior = load_priors()[BETA_PRIOR_NAME]
-    index = {name: column for column, name in enumerate(prior.parameter_names)}
-    missing = [name for name in lambda_names if name not in index]
-    if missing:
-        raise ValueError(
-            f"The prepared calvados priors lack columns for {missing}"
-        )
-    columns = [index[name] for name in lambda_names]
+    explicit = setting("posterior", "model")
+    if explicit is not None:
+        path = Path(explicit)
+        return path if path.is_absolute() else HERE.parent / path
+    campaign = campaign_dir()
+    mean_spec = setting("fit", "mean_spec")
+    tag = f"{round((1 - setting('fit', 'test_fraction')) * 100):02d}"
+    tag += f"{round(setting('fit', 'test_fraction') * 100):02d}"
+    if mean_spec != "data":
+        tag += f"_{mean_spec}"
+    protein = setting("campaign", "protein")
     return (
-        torch.as_tensor(prior.alpha[columns], dtype=torch.float64),
-        torch.as_tensor(prior.beta[columns], dtype=torch.float64),
+        campaign / f"fit{tag}" / f"rg_{protein.lower()}_12d.lgp"
     )
 
 
@@ -115,11 +111,6 @@ def differentiable_predict(model, X):
     return torch.stack(predictions).mean(dim=0)
 
 
-def tempered_beta(alpha, beta, exponent):
-    """Parameters of Beta(alpha, beta)**exponent: Beta(e(a-1)+1, e(b-1)+1)."""
-    return exponent * (alpha - 1.0) + 1.0, exponent * (beta - 1.0) + 1.0
-
-
 def build_model(model, prior_kind, lambda_names=None, exponent=1.0):
     """The pyro model: priors, GP prediction, Gaussian Rg likelihood."""
     y_ref = torch.tensor(model.y_ref, dtype=torch.float64)
@@ -129,7 +120,7 @@ def build_model(model, prior_kind, lambda_names=None, exponent=1.0):
     high = torch.full((model.n_inputs,), LAMBDA_HIGH)
     alpha = beta = None
     if prior_kind == "beta":
-        alpha, beta = beta_prior_columns(lambda_names)
+        alpha, beta = beta_prior_columns(lambda_names, BETA_PRIOR_NAME)
         if exponent != 1.0:
             alpha, beta = tempered_beta(alpha, beta, exponent)
 
@@ -200,66 +191,43 @@ def marginal_plot(samples, prior_kind, prior, out_file):
 
 
 def sorted_names():
-    """The 12 active lambda names in one-letter order, from the fit."""
-    from examples.calvados_openmm.fit_protein_gp import active_columns
-    from bff.qoi.dataset import QoIDataset
+    """The active lambda names (three-letter sorted), from the fit."""
+    from bff.qoi.dataset import QoIDataset  # noqa: E402
+    from examples.calvados_openmm.sample_points import active_columns  # noqa: E402
 
-    dataset = QoIDataset.load(str(HERE / "campaign_ctd2" / "rg_ctd2.pt"))
+    dataset = QoIDataset.load(str(campaign_dir() / "rg_ctd2.pt"))
     return [
         dataset.parameter_names[i].split()[1]
         for i in active_columns(dataset.parameter_names)
     ]
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(
-        description="Learn the CTD2 lambda posterior with pyro NUTS.",
-    )
-    parser.add_argument(
-        "--model", type=Path, default=DEFAULT_MODEL,
-        help="committee .lgp to learn against (default: fit8020)",
-    )
-    parser.add_argument(
-        "--prior", default="normal", choices=("normal", "uniform", "beta"),
-        help="lambda prior: normal centred in the sampled range (default), "
-             "uniform over it, or the prepared independent Beta priors "
-             "from examples/calvados/prepare_priors",
-    )
-    parser.add_argument(
-        "--prior-exponent", type=float, default=1.0,
-        help="tempering exponent of the lambda prior (calvados paper: "
-             "0.05); the likelihood is never tempered",
-    )
-    parser.add_argument("--num-warmup", type=int, default=500)
-    parser.add_argument("--num-samples", type=int, default=1000)
-    parser.add_argument("--seed", type=int, default=PYRO_SEED)
-    parser.add_argument(
-        "--device", default="cpu", help="'cpu' (default) or 'cuda'",
-    )
-    return parser.parse_args()
-
-
 def main():
-    args = parse_args()
+    model_path = posterior_model()
+    prior = setting("posterior", "prior")
+    prior_exponent = setting("posterior", "prior_exponent")
+    num_warmup = setting("posterior", "num_warmup")
+    num_samples = setting("posterior", "num_samples")
+    seed = PYRO_SEED
     torch.set_default_dtype(torch.float64)
-    torch.manual_seed(args.seed)
-    pyro.set_rng_seed(args.seed)
+    torch.manual_seed(seed)
+    pyro.set_rng_seed(seed)
 
-    model = LGPCommittee.load(str(args.model))
+    model = LGPCommittee.load(str(model_path))
     lambda_names = list(model.parameter_names)
     prior_object = None
-    if args.prior == "beta":
+    if prior == "beta":
         alpha, beta = beta_prior_columns(lambda_names)
-        if args.prior_exponent != 1.0:
-            alpha, beta = tempered_beta(alpha, beta, args.prior_exponent)
+        if prior_exponent != 1.0:
+            alpha, beta = tempered_beta(alpha, beta, prior_exponent)
         from types import SimpleNamespace
 
         prior_object = SimpleNamespace(alpha=alpha.numpy(), beta=beta.numpy())
     print(
-        f"surrogate: {args.model.name} | members {model.n_members} | "
+        f"surrogate: {model_path.name} | members {model.n_members} | "
         f"train points {len(model.members[0].X_train)} | "
         f"y_ref {model.y_ref[0]:.3f} nm | n_eff {model.n_eff:.1f} | "
-        f"prior {args.prior} exponent {args.prior_exponent}",
+        f"prior {prior} exponent {prior_exponent}",
         flush=True,
     )
     if prior_object is not None:
@@ -270,14 +238,14 @@ def main():
         print(f"beta prior columns: {preview}", flush=True)
 
     kernel = NUTS(
-        build_model(model, args.prior, lambda_names, args.prior_exponent),
+        build_model(model, prior, lambda_names, prior_exponent),
         target_accept_prob=0.8,
         max_tree_depth=10,
     )
     mcmc = MCMC(
         kernel,
-        num_samples=args.num_samples,
-        warmup_steps=args.num_warmup,
+        num_samples=num_samples,
+        warmup_steps=num_warmup,
         disable_progbar=True,
     )
     mcmc.run()
@@ -291,12 +259,12 @@ def main():
     n_eff = np.asarray(torch.as_tensor(theta_diag["n_eff"]), dtype=float)
     r_hat = np.asarray(torch.as_tensor(theta_diag["r_hat"]), dtype=float)
     summary = {
-        "model": str(args.model),
-        "prior": args.prior,
-        "prior_exponent": args.prior_exponent,
-        "num_warmup": args.num_warmup,
-        "num_samples": args.num_samples,
-        "seed": args.seed,
+        "model": str(model_path),
+        "prior": prior,
+        "prior_exponent": prior_exponent,
+        "num_warmup": num_warmup,
+        "num_samples": num_samples,
+        "seed": seed,
         "lambda_names": [f"lambda {name}" for name in sorted_names()],
         "posterior_mean": {
             name: float(value)
@@ -323,21 +291,21 @@ def main():
             for name, a, b in zip(lambda_names, prior_object.alpha, prior_object.beta)
         }
 
-    out_dir = args.model.parent / (
-        "posterior" if args.prior == "normal" else f"posterior_{args.prior}"
+    out_dir = model_path.parent / (
+        "posterior" if prior == "normal" else f"posterior_{prior}"
     )
-    if args.prior_exponent != 1.0:
-        out_dir = Path(f"{out_dir}_e{args.prior_exponent:g}")
+    if prior_exponent != 1.0:
+        out_dir = Path(f"{out_dir}_e{prior_exponent:g}")
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "samples": {key: torch.as_tensor(value) for key, value in samples.items()},
-            "model": str(args.model),
-            "prior": args.prior,
+            "model": str(model_path),
+            "prior": prior,
             "lambda_names": summary["lambda_names"],
-            "num_warmup": args.num_warmup,
-            "num_samples": args.num_samples,
-            "seed": args.seed,
+            "num_warmup": num_warmup,
+            "num_samples": num_samples,
+            "seed": seed,
             "diagnostics": {
                 "n_eff": torch.as_tensor(n_eff),
                 "r_hat": torch.as_tensor(r_hat),
@@ -346,10 +314,10 @@ def main():
         out_dir / "chain.pt",
     )
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    marginal_plot(samples, args.prior, prior_object, out_dir / "marginals.png")
+    marginal_plot(samples, prior, prior_object, out_dir / "marginals.png")
 
     print(
-        f"posterior mean/std (first 4 lambdas): "
+        "posterior mean/std (first 4 lambdas): "
         + ", ".join(
             f"{name.split()[1]} {summary['posterior_mean'][name]:.3f}"
             f"+-{summary['posterior_std'][name]:.3f}"

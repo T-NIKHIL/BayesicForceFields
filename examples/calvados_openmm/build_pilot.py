@@ -39,20 +39,21 @@ import numpy as np
 import pandas as pd
 
 from examples.calvados.fetch_data import RAW, verified_bytes
+from examples.calvados_openmm.utils import setting
 
 HERE = Path(__file__).resolve().parent
 PILOT = HERE / "pilot"
 VALIDATE = HERE / "validate"
 
-# --- upstream simulate.py constants (M1_24) -----------------------------
-EPS_HI = 4.184 * 0.2          # kJ/mol, lj_eps
-R_AH = 2.4                    # nm, Ashbaugh-Hatch cutoff (mode='shift')
-R_YK = 4.0                    # nm, Yukawa cutoff (mode='shift')
-BOND_K = 8033.0               # kJ/mol/nm^2
-BOND_R0 = 0.38                # nm
-DT = 0.01                     # ps
-TABLE_STEP = 0.002            # nm, user-table grid spacing
-TABLE_MAX = 5.0               # nm, table range: must cover rvdw + 1
+# --- upstream simulate.py constants (M1_24), from settings.yaml ----------
+EPS_HI = 4.184 * setting("forcefield", "eps_hi_kcal_mol")  # kJ/mol, lj_eps
+R_AH = setting("forcefield", "ah_cutoff_nm")      # nm, AH cutoff (mode='shift')
+R_YK = setting("forcefield", "yukawa_cutoff_nm")  # nm, Yukawa cutoff (mode='shift')
+BOND_K = setting("forcefield", "bond_k_kj_mol_nm2")  # kJ/mol/nm^2
+BOND_R0 = setting("forcefield", "bond_r0_nm")     # nm
+DT = setting("md", "dt_ps")                       # ps
+TABLE_STEP = setting("forcefield", "table_step_nm")  # nm, user-table grid spacing
+TABLE_MAX = setting("forcefield", "table_max_nm")  # table range: must cover rvdw + 1
 # Hst5 conditions from upstream analyse.py (initProteinsRgs)
 TEMP = 293.0                  # K
 PH = 7.5
@@ -87,8 +88,8 @@ def residues_table(lambda_column="lambdas"):
 def debye(temperature, ionic):
     """(kappa in 1/nm, lB in nm, RT in kJ/mol) exactly as upstream."""
     RT = 8.3145 * temperature * 1e-3
-    fepsw = lambda T: (5321 / T + 233.76 - 0.9297 * T
-                       + 0.1417e-2 * T * T - 0.8292e-6 * T ** 3)  # noqa: E731
+    fepsw = lambda T: (5321 / T + 233.76 - 0.9297 * T  # noqa: E731
+                       + 0.1417e-2 * T * T - 0.8292e-6 * T ** 3)
     epsw = fepsw(temperature)
     lB = 1.6021766 ** 2 / (4 * math.pi * 8.854188 * epsw) * 6.022 * 1000 / RT
     kappa = math.sqrt(8 * math.pi * lB * ionic * 6.022 / 10)
@@ -164,9 +165,17 @@ def protein_fasta(protein_id=None):
     table = pd.read_csv(HERE.parent / "calvados" / "c2_rg.csv")
     hit = table[table.iloc[:, 0] == protein_id]
     if hit.empty:
+        candidates = [
+            known for known in table.iloc[:, 0]
+            if known.lower() == str(protein_id).lower()
+        ]
+        hint = (
+            f" (did you mean {candidates[0]!r}? ids are case-sensitive)"
+            if candidates else ""
+        )
         raise ValueError(
             f"calvados_openmm pilot: protein {protein_id!r} not found in "
-            "examples/calvados/c2_rg.csv"
+            f"examples/calvados/c2_rg.csv{hint}"
         )
     return str(hit.iloc[0]["fasta"])
 
@@ -368,8 +377,12 @@ def build_pilot():
             (PILOT / "tables" / f"table_{gi}-{gj}.xvg").write_text(text)
     n = len(types)
     box = n * BOND_R0 + 1
-    (PILOT / f"{PROTEIN.lower()}.gro").write_text(gro_lines(types, residues_ext, sequence, box))
-    (PILOT / f"{PROTEIN.lower()}.top").write_text(top_text(types, residues_ext, sequence))
+    (PILOT / f"{PROTEIN.lower()}.gro").write_text(
+        gro_lines(types, residues_ext, sequence, box)
+    )
+    (PILOT / f"{PROTEIN.lower()}.top").write_text(
+        top_text(types, residues_ext, sequence)
+    )
     (PILOT / "index.ndx").write_text(ndx_text(types))
     # 10k equilibration steps (upstream: 10000 at dt 0.005) + 1 ns pilot
     (PILOT / "run.mdp").write_text(mdp_text(groups, nsteps=10000 + 100000))
@@ -377,7 +390,10 @@ def build_pilot():
         parameters_md(residues_ext, types, kappa, lB, RT)
     )
     print(f"pilot written to {PILOT}")
-    print(f"  {len(groups)} residue types -> {len(groups) * (len(groups) + 1) // 2} pair tables")
+    print(
+        f"  {len(groups)} residue types"
+        f" -> {len(groups) * (len(groups) + 1) // 2} pair tables"
+    )
     print(f"  box {box:.2f} nm, {n} beads, {TEMP} K, I = {IONIC} M")
 
 

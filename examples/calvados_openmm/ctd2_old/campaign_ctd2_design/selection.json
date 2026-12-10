@@ -1,0 +1,12 @@
+{
+  "mode": "design",
+  "protein": "CTD2",
+  "n_samples": 10,
+  "active_dimensions": 18,
+  "seed": 2026,
+  "neighbor_spacing_active_dims": {
+    "min": 1.0160192734896945,
+    "median": 1.1388157226449747
+  },
+  "note": "rows 0..N-1 of the seed-2026 scrambled Sobol sequence over the active residues; region labels need Rg data and are added by the test/region modes once a campaign exists"
+}
