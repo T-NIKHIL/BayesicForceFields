@@ -1,0 +1,14 @@
+# The fit_protein_gp.py driver: mode selection and GP fit knobs.
+
+fit:
+  mode: 'loso'          # (Required) Choose between leave one sobol out (loso) and 'fit'
+  mean_spec: 'linear'   # (Required) GP mean to use : constant, linear, NN
+  seed: 2026            # (Required) GP fit seed
+  test_fraction: 0.2    # (Required) held-out fraction of a campaign fit
+  n_hyper_max: 80       # (Required) hyperparameter fit iterations
+  loso:
+    first_fold: 0
+    stop_fold: 8             # exclusive, so this runs folds 0–7
+    collect: false           # true loads saved fold models to rebuild reports
+    dataset: null            # null uses rg_ctd2.pt in the campaign directory
+    out_name: loso           # directory under the campaign

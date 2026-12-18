@@ -31,7 +31,6 @@ Three modes:
 
 import io
 import json
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -43,11 +42,11 @@ from examples.calvados.fetch_data import RAW, verified_bytes
 from examples.calvados_openmm import run_pilot_openmm as rp
 from examples.calvados_openmm.plot import plot_split_dimensions
 from examples.calvados_openmm.utils import (
-    SETTINGS_FILE,
-    setting,
+    campaign_dir as campaign_dir_for_protein,
 )
 from examples.calvados_openmm.utils import (
-    campaign_dir as campaign_dir_for_protein,
+    copy_config,
+    setting,
 )
 
 HERE = Path(__file__).resolve().parent
@@ -140,12 +139,10 @@ def write_outputs(mode, out_dir, table, report):
     table.to_csv(out_dir / f"{mode}_points.csv", index=False)
     (out_dir / "selection.json").write_text(json.dumps(report, indent=2) + "\n")
     if mode in ("test", "region"):
-        # A copy of settings.yaml travels with the selection: the
+        # A verbatim copy of config/ travels with the selection: the
         # provenance of the sampling constants and split geometry used.
-        settings_copy = out_dir / "settings.yaml"
-        if not settings_copy.exists():
-            shutil.copyfile(SETTINGS_FILE, settings_copy)
-            print(f"settings copied to {settings_copy}", flush=True)
+        if copy_config(out_dir / "config"):
+            print(f"config copied to {out_dir / 'config'}", flush=True)
     print(f"outputs in {out_dir}", flush=True)
 
 

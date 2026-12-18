@@ -1,0 +1,15 @@
+# The sample_points.py driver: mode selection and mode knobs.
+
+sampling:
+  mode: 'design'            # (Required) 'design' generates the campaign matrix;
+  n_dims_split: 3           # (Required) region geometry; changing it invalidates existing loso/ artifacts
+  n_points: 20              # (Required) default size of the test and region modes
+  base_per_region: 2        # (Required) region mode: quota per region
+  extra_for_worst: 4        # (Required) region mode: extras for the worst folds. In this case, the 4 worst folds get an extra point
+  candidate_batch: 512      # (Required) region mode: Sobol rows drawn per candidate batch
+                            # 'test' continues the campaign sequence with holdout points;
+                            # 'region' adds fresh points inside the poorly-fit LOSO regions.
+  start_row: null           # (Required) test/region modes: first sequence row to use
+                            # (default: the campaign's row count; pass more when earlier runs consumed rows)
+  out_dir: 'ctd2/design'    # (Optional) output directory (default: <campaign>_<mode>)
+  regions: null             # (Required) region mode : comma-separated region ids overriding the RMSE-weighted allocation, e.g. '7,0,4,3'

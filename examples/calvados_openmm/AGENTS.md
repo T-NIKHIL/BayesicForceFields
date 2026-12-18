@@ -6,11 +6,16 @@ wraps it in BFF sampling/fitting/learning stages.
 
 ## Configuration architecture
 
-- `settings.yaml` is the **only input source** for every script:
+- The **`config/` directory is the only input source** for every script:
   `run_pilot_openmm.py`, `sample_points.py`, `run_protein_campaign.py`,
-  `fit_protein_gp.py`, `learn_protein_posterior.py`. Read constants only
-  through `utils.setting(*keys)` (or `utils.campaign_dir()`); a missing
-  key must fail with the dotted key and the file, never a bare KeyError.
+  `fit_protein_gp.py`, `learn_protein_posterior.py`, and the qoi modules.
+  One yaml per top-level section (`sobol.yaml`, `md.yaml`,
+  `forcefield.yaml`, `campaign.yaml`, `sampling.yaml`, `fit.yaml`,
+  `posterior.yaml`, `proteins.yaml`, `qoi.yaml`); `utils.py` merges them
+  into one mapping, so `utils.setting("md", "dt_ps")` is unchanged. A
+  missing key must fail with the dotted key and the owning file
+  (`config/md.yaml: missing constant 'md.dt_ps'`), never a bare
+  KeyError. A top-level section defined in two files is a hard error.
   Every key is marked (Required)/(Optional) in its comment - keep those
   markers accurate when adding or moving keys.
 - **No argparse anywhere** (sole exception: `plot.py`'s standalone CLI).
@@ -18,13 +23,17 @@ wraps it in BFF sampling/fitting/learning stages.
   `fit.mode` = fit/loso). Do not reintroduce option flags for things the
   yaml already defines; delete retired flag code outright rather than
   commenting it out.
-- The `campaign:` section drives `run_protein_campaign.py` (protein,
-  name, points_csv, compare_to). The script's only command-line input is
-  bare integer sample indices (the Slurm array-task entry point).
+- The `campaign:` section (config/campaign.yaml) drives
+  `run_protein_campaign.py` (protein, name, points_csv, compare_to). The
+  script's only command-line input is bare integer sample indices (the
+  Slurm array-task entry point).
 - `campaign.name` resolves as a path **relative to the example directory**
-  (absolute wins; null = `<protein lc>/campaign_<protein lc>`) - the same
-  rule in `utils.campaign_dir()`, `sample_points.main()`, and
+  (`utils.EXAMPLE_DIR`; absolute wins; null =
+  `<protein lc>/campaign_<protein lc>`) - the same rule in
+  `utils.campaign_dir()`, `sample_points.main()`, and
   `fit_protein_gp.CAMPAIGN`. Never reintroduce per-script resolution.
+  yaml paths in general resolve against `EXAMPLE_DIR`, not the config
+  files' location.
 - Mode functions read their knobs from the yaml at call time
   (`sample_points.design_mode/test_mode/region_mode`,
   `fit_protein_gp.run_holdout_fit/run_loso_from_settings`) and take
@@ -84,10 +93,13 @@ priors.json format byte-compatible with `examples/calvados`'s (both
 
 ## Provenance copies
 
-- `run_protein_campaign` copies `settings.yaml` into the campaign
-  directory on first run and never overwrites an existing copy.
-- `sample_points` copies it into test/region out_dirs (not design).
-Keep both behaviors; the copies are the record of what a run used.
+- `run_protein_campaign` copies the whole `config/` directory into the
+  campaign directory on first run and never overwrites an existing copy
+  (`utils.copy_config`).
+- `sample_points` copies it into test/region out_dirs (not design); the
+  qoi modules copy it into their output dirs the same way.
+Keep all of these behaviors; the copies are the record of what a run
+used. `copy_config` is the single helper - do not hand-roll file copies.
 
 ## Physics regression checks
 
@@ -108,7 +120,7 @@ directories created inside the example - remove them before finishing).
 
 Duplicated module-level constants across scripts are acceptable and
 intended - the user prefers scripts that stand alone. Do not centralize
-constants beyond `settings.yaml`, and do not deduplicate the physics
+constants beyond the `config/` files, and do not deduplicate the physics
 *functions*: the pair math lives once in `run_pilot_openmm` (validated by
 the two-bead check) and is imported, never copied. Small shared helpers
 (`utils.setting`, `utils.campaign_dir`, the prior accessors in
@@ -128,7 +140,7 @@ or delete them, and do not resurrect removed CLI flags in them.
 - Errors name the script, the protein/sample, and the key or path.
   Protein ids from `c2_rg.csv` are case-sensitive; unknown ids should be
   suggested case-corrected (see `protein_record`/`protein_fasta`).
-- pathlib everywhere; yaml paths resolve relative to `settings.yaml`.
+- pathlib everywhere; yaml paths resolve relative to the example directory.
 - Minimize the number of functions; prefer direct, human-readable code
   over delegation layers.
 - Run outputs are user data: never delete, overwrite, or "clean" campaign

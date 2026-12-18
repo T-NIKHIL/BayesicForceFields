@@ -1,0 +1,13 @@
+# CALVADOS2 pair physics, exactly as upstream simulate.py (M1_24);
+# baked into the committed artifacts (pilot/ tables,
+# validate/expected_energy.txt, every completed trajectory) -
+# do not change retroactively.
+
+forcefield:
+  eps_hi_kcal_mol: 0.2      # (Required) lj_eps; EPS_HI = 4.184 * this in kJ/mol
+  ah_cutoff_nm: 2.4         # (Required) Ashbaugh-Hatch cutoff, energy-shifted (mode='shift')
+  yukawa_cutoff_nm: 4.0     # (Required) Yukawa cutoff, energy-shifted
+  bond_k_kj_mol_nm2: 8033.0 # (Required) harmonic bond force constant
+  bond_r0_nm: 0.38          # (Required) harmonic bond rest length
+  table_step_nm: 0.002      # (Required) GROMACS user-table grid spacing
+  table_max_nm: 5.0         # (Required) table range: must cover rvdw + 1

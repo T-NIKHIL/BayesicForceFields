@@ -1,0 +1,6 @@
+# Protein identity defaults shared by the pilot and the campaign.
+
+proteins:
+  default: CTD2         # (Required) protein id the pilot simulates
+  aliases:              # (Optional) c2_rg.csv id -> M1_24 snapshot id map
+    aSyn: aSyn140

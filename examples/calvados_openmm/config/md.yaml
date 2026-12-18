@@ -1,0 +1,12 @@
+# Integrator and simulation protocol (run_pilot_openmm.py,
+# run_protein_campaign.py, build_pilot.py dt).
+
+md:
+  seed: 2026                # (Required) integrator/velocity seed = md.seed + sample index
+  friction_ps: 0.01         # (Required) corrected Langevin friction (ctd2/plot_friction_rg.py)
+  dt_ps: 0.01               # (Required) production step (LangevinMiddle); equilibration at dt/2 (10 fs = 0.01 ps)
+  equil_steps: 10000000     # (Required) 50 ns at dt 0.005 ps
+  prod_steps: 50000000      # (Required) 500 ns at dt 0.01 ps
+  report_interval: 1000     # (Required) frames every 10 ps (the frame axis everywhere)
+  checkpoint_interval: 500000   # (Required) steps between context checkpoints
+  progress_interval: 50000      # (Required) steps between progress prints

@@ -1,0 +1,8 @@
+results/
+data/**
+!data/**/
+!data/**/README.md
+.DS_Store
+__pycache__/
+models/*
+!models/README.md

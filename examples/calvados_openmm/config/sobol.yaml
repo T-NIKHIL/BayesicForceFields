@@ -1,0 +1,16 @@
+# Sobol design constants (sample_points.py).
+#
+# sobol.seed is baked into every committed design (sobol_points.txt,
+# points.csv files); a different seed silently breaks the continuation
+# and regression checks - do not change retroactively.
+#
+# Every key is marked (Required) or (Optional). Required keys must be
+# present: a missing key stops the script at the access site with the
+# dotted key and this file. Optional keys may be set to null, which
+# falls back as noted per key.
+
+sobol:
+  seed: 2026        # (Required) scrambled Sobol seed; do not change retroactively
+  low: 0.001        # (Required) sampled lambda range
+  high: 0.999       # (Required) sampled lambda range
+  n_samples: 64     # (Required) default campaign size; powers of 2 stay balanced

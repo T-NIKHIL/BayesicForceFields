@@ -1,0 +1,14 @@
+# The campaign run_protein_campaign.py executes: the driver section.
+# One campaign at a time - change these between submissions. Paths are
+# absolute or relative to the example directory.
+
+campaign:
+  protein: CTD2         # (Required) c2_rg.csv id to run (the pilot uses proteins.default)
+  name: 'ctd2/campaign_ctd2'               # (Optional) campaign directory: a path relative to the
+                        # example directory (absolute wins); null = <protein lc>/campaign_<protein lc>
+  points_csv: 'ctd2/design/design_points.csv'   # (Optional) explicit lambda rows CSV
+                        # (the reviewed 64-point design; written by sample_points
+                        # in design mode). null = the Sobol design. Any path:
+                        # absolute, or relative to the example directory.
+  compare_to: null      # (Optional) reference campaign dir for per-sample comparison;
+                        # null = none

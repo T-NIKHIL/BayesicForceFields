@@ -1,0 +1,14 @@
+# The learn_protein_posterior.py driver: one posterior at a time.
+
+posterior:
+  model: null           # (Required) committee .lgp to learn against; null =
+                        # <campaign>/fit<NNNN[_mean]>/rg_<protein>_12d.lgp
+  prior: normal         # (Required) 'normal', 'uniform', or 'beta'
+  prior_exponent: 1.0   # (Required) tempering exponent of the lambda prior
+                        # (calvados paper: 0.05); the likelihood is never tempered
+  seed: 2026            # (Required) pyro RNG seed
+  lambda_low: 0.001     # (Required) NUTS prior support for the lambdas
+  lambda_high: 0.999    # (Required) NUTS prior support for the lambdas
+  num_warmup: 500       # (Required) NUTS warmup steps
+  num_samples: 1000     # (Required) NUTS posterior samples
+  beta_prior_name: independent_beta   # (Required) key in examples/calvados_openmm/generated/priors/priors.json

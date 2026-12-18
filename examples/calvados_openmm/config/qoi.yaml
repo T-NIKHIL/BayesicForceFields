@@ -1,0 +1,68 @@
+# Postprocessing experiments; no changes to simulation settings are required.
+# Owned by the qoi modules (qoi/j-couplings/prepare_ctd2_aa.py, qoi/j-couplings/run_ctd2_aa.py,
+# qoi/j-couplings/scalar_couplings.py).
+
+qoi:
+  atomistic:
+    protein: CTD2         # (Required) exact c2_rg.csv sequence and solution conditions
+    output_dir: qoi/j-couplings/data/all_atom/ctd2_100ns  # (Required) new, separate atomistic run
+    cg_topology: qoi/j-couplings/data/calvados/ctd2_calvados_topology.pdb  # (Required) starting CG identities only
+    cg_trajectory: qoi/j-couplings/data/calvados/ctd2_calvados_500ns.dcd  # (Required) starting coordinates
+    cg_frame: 10000       # (Required) zero-based starting frame (100 ns in this CG run)
+    forcefield_archive: qoi/j-couplings/data/all_atom/ctd2_100ns/a99SBdisp_ff.tar  # (Required) complete force field
+    cg2all_env: /uochb/soft/users/thota/IDPAnneal-pool/cg2all/env  # (Required) Aurum
+    cg2all_checkpoint: /uochb/soft/users/thota/IDPAnneal-pool/cg2all/env/lib/python3.10/site-packages/cg2all/model/CalphaBasedModel.ckpt  # (Required) existing model
+    python: /home/thota/envs/bff/bin/python  # (Required) existing Aurum Python
+    gromacs_selector: aurum/gend/md  # (Required) official Aurum software stack
+    gromacs_module: gromacs/2026.3-serial-cuda  # (Required) GPU GROMACS
+    seed: 2026            # (Required) atomistic velocity/thermostat/ion seed
+    padding_nm: 2.0        # (Required) dodecahedral solvent padding
+    pressure_bar: 1.0      # (Required) explicit-solvent pressure
+    cutoff_nm: 1.0         # (Required) PME real-space and LJ cutoff
+    timestep_ps: 0.002     # (Required) 2 fs, hydrogen-bond constraints
+    em_steps: 50000        # (Required) steepest-descent minimization limit
+    em_tolerance: 1000.0   # (Required) target maximum force, kJ/mol/nm
+    nvt_ns: 0.2           # (Required) restrained thermal equilibration
+    npt_ns: 1.0           # (Required) restrained density equilibration
+    equil_ns: 5.0         # (Required) unrestrained equilibration, discarded
+    production_ns: 100.0  # (Required) approved all-atom pilot production length
+    output_interval_ps: 10.0  # (Required) protein trajectory interval
+    checkpoint_minutes: 5.0  # (Required) GROMACS checkpoint frequency
+    max_runtime_hours: 3.25   # (Required) leave time for archiving before wall limit
+    max_segments: 12      # (Required) bounded continuation chain, at most 48 GPU h
+    slurm:
+      time: '04:00:00'    # (Required) site-preferred short jobs
+      memory: 16G         # (Required) per-job memory
+      cpus: 4             # (Required) one GROMACS rank with OpenMP
+      constraint: gen-d   # (Required) matches the selected software generation
+      gpus: 1             # (Required) one GPU for this single CTD2 pilot
+  scalar_couplings:
+    mode: cg             # (Required) cg or roundtrip (atomistic -> CA -> atomistic)
+    topology: qoi/j-couplings/data/calvados/ctd2_calvados_topology.pdb  # (Required) CTD2 CG residue identities
+    trajectory: qoi/j-couplings/data/calvados/ctd2_calvados_500ns.dcd  # (Required) completed CG trajectory
+    checkpoint: qoi/j-couplings/models/CalphaBasedModel-FIX.ckpt  # (Required) fixed-CA model
+    output_dir: qoi/j-couplings/results/j_couplings_calvados  # (Required) must not exist
+    backmap_command: [/uochb/soft/users/thota/IDPAnneal-pool/cg2all/env/bin/convert_cg2all]  # (Required) Aurum environment
+    device: cpu          # (Required) cg2all inference device
+    histidine: HSE       # (Required) explicit HSD/HSE; bypass random HIS assignment
+    max_ca_distance_nm: 0.6  # (Required) detect chain breaks or incorrect units
+    frames:
+      start: 0           # (Required) original frame index, zero-based
+      stop: null         # (Optional) exclusive original frame index; null = all frames
+      stride: 100        # (Required) every 1 ns throughout the CG trajectory
+    chunk_size: 100       # (Required) input reading chunk size
+    block_size: 50        # (Required) 50 ns blocks for the CG ensemble
+    excluded_residues: [PRO, GLY]  # (Required) PRO lacks HN; GLY needs special handling
+    karplus:
+      # Hu & Bax (1997), as tabulated by MDTraj (Bax1997).
+      # J = A*cos(phi + phase)^2 + B*cos(phi + phase) + C.
+      a_hz: 7.09         # (Required) A, Hz
+      b_hz: -1.42        # (Required) B, Hz
+      c_hz: 1.55         # (Required) C, Hz
+      phase_deg: -60.0   # (Required) phase added to backbone phi, degrees
+  assessment:
+    output_dir: qoi/j-couplings/results/j_coupling_comparison  # (Required) new report directory
+    roundtrip_dir: qoi/j-couplings/results/j_couplings_aa_roundtrip  # (Required) paired AA results
+    cg_dir: qoi/j-couplings/results/j_couplings_calvados  # (Required) independent CG results
+    block_ns: 10.0        # (Required) AA sampling diagnostic block duration
+    image_stride_frames: 100  # (Required) heavy-atom periodic-image check spacing

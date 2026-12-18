@@ -67,7 +67,7 @@ import pandas as pd
 from examples.calvados.fetch_data import RAW, verified_bytes
 from examples.calvados_openmm import run_pilot_openmm as rp
 from examples.calvados_openmm.sample_points import parameter_names, sobol_points
-from examples.calvados_openmm.utils import SETTINGS_FILE, campaign_dir, setting
+from examples.calvados_openmm.utils import campaign_dir, copy_config, setting
 
 # The campaign that this script runs, from the campaign: section of
 # settings.yaml (the driver file); null falls back as commented there.
@@ -230,6 +230,17 @@ def run_sample(
     # The positions and velocities at the final step.
     simulation.saveState(str(sample_dir / "final_state.xml"))
 
+    # Archive the trajectory next to the sample's outputs: Rg, PRE and
+    # other observables are computed from it after the campaign. Copied
+    # before rg.txt (the completion marker) so a crash mid-copy leaves
+    # the sample unfinished and the task reruns instead of counting a
+    # half-archived sample complete.
+    archived = sample_dir / f"{protein_id.lower()}.dcd"
+    shutil.copyfile(dcd_path, archived)
+    print(
+        f"vec_{index:03d}: trajectory archived to {archived}", flush=True,
+    )
+
     masses = np.array([r["mass"] for r in particle_records])
     rg = rp.radius_of_gyration(sample_dir / pdb_name, dcd_path, masses, box)
     np.savetxt(rg_file, rg, fmt="%.4f")
@@ -345,12 +356,11 @@ def run_campaign(indices=()):
             stacklevel=2,
         )
     out_dir.mkdir(parents=True, exist_ok=True)
-    # A copy of settings.yaml travels with the campaign: the provenance
-    # of every constant the run used, however the file changes later.
-    settings_copy = out_dir / "settings.yaml"
-    if not settings_copy.exists():
-        shutil.copyfile(SETTINGS_FILE, settings_copy)
-        print(f"settings copied to {settings_copy}", flush=True)
+    # A verbatim copy of config/ travels with the campaign: the
+    # provenance of every constant the run used, however the files
+    # change later. An existing copy is never overwritten.
+    if copy_config(out_dir / "config"):
+        print(f"config copied to {out_dir / 'config'}", flush=True)
     # Lambda for each AA sorted by One Letter AA Codes
     names = parameter_names()
     tolerance = 1e-9  # in-memory designs are exact; CSVs set their own
