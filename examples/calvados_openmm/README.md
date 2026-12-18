@@ -7,8 +7,9 @@ directly as OpenMM custom forces, wrapped in a BFF workflow:
 (2) GP surrogate fits, and
 (3) posterior learning.
 
-The physics reproduces the upstream KULL-Centre M1_24 simulation
-(`simulate.py`, HOOMD + azplugins) exactly:
+Here we use OpenMM but the physics reproduces the upstream KULL-Centre M1_24 simulation
+(`simulate.py`, HOOMD + azplugins) exactly. The CG model and potentials used
+are as follows :
 
 - one bead per residue, terminal beads X (+1 e, +2 Da) and Z (-1 e, +16 Da)
 - **Ashbaugh-Hatch pair energy**, **arithmetic sigma/lambda mixing**, **energy-shifted
@@ -28,11 +29,7 @@ The `config/` directory is the only input source for every script in this
 example: one yaml file per top-level section (`sobol.yaml`, `md.yaml`,
 `forcefield.yaml`, `campaign.yaml`, `sampling.yaml`, `fit.yaml`,
 `posterior.yaml`, `proteins.yaml`, `qoi.yaml`). `utils.py` merges them, so
-scripts read dotted keys (`setting("md", "dt_ps")`) as before. Every key
-is marked **(Required)** or **(Optional)** in its comment; a missing
-required key stops the script at the access site with the dotted key and
-the owning file (`config/md.yaml: missing constant 'md.equil_steps'`).
-A section defined in two files is a hard error.
+scripts read dotted keys (`setting("md", "dt_ps")`). 
 
 `config/campaign.yaml` drives `run_protein_campaign.py`:
 
@@ -166,8 +163,3 @@ flag-based invocations used before the yaml driver existed.
 - `check_pinned_columns` (campaign): the design must vary exactly the
   sequence's residues and pin the absent ones at their own optimized
   lambdas.
-
-Run outputs (`campaign_*/`, `pilot_openmm/`, `generated/`, figures) are not
-committed; the committed artifacts are the pilots, the validation systems,
-and the historical campaign summaries referenced by the notebooks and
-analyses.
