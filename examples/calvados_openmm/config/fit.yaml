@@ -8,7 +8,7 @@ fit:
   n_hyper_max: 80       # (Required) hyperparameter fit iterations
   loso:
     first_fold: 0
-    stop_fold: 8             # exclusive, so this runs folds 0–7
+    stop_fold: 8             # exclusive; 2**sampling.n_dims_split folds, so 8 here
     collect: false           # true loads saved fold models to rebuild reports
-    dataset: null            # null uses rg_ctd2.pt in the campaign directory
+    dataset: null            # null uses rg_<protein lc>.pt in the campaign dir
     out_name: loso           # directory under the campaign

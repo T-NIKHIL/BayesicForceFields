@@ -225,10 +225,19 @@ def extended_residues(residues, terminal):
         table.loc[name] = row
     return table
 
-def particle_records(lambdas=LAMBDA_COLUMN, protein_id=PROTEIN_ID):
-    """One record per bead: (type, sigma, lambda, charge, mass)."""
-    # All the 20 AA with MW, sigmas, charge, hydropathys from HPS,
-    residues = residues_table(lambdas)
+def particle_records(lambdas=LAMBDA_COLUMN, protein_id=PROTEIN_ID, ph=None):
+    """One record per bead: (type, sigma, lambda, charge, mass).
+
+    The HIS charge is evaluated at the simulated protein's own pH (its
+    c2_rg.csv value, exactly as upstream genParams sets
+    r.loc['H', 'q'] = 1/(1 + 10**(pH - 6))); ``ph`` overrides it.
+    Before the design sweep this silently used the pH of the
+    module-default protein (CTD2, 7.5), correct only when protein_id
+    was CTD2 itself.
+    """
+    if ph is None:
+        ph = protein_conditions(protein_record(protein_id))[2]
+    residues = residues_table(lambdas, ph)
     sequence, types, terminal = type_sequence(protein_id)
     records_ext = extended_residues(residues, terminal)
     records = []
@@ -380,11 +389,16 @@ def build_topology(records, sequence):
     return topology
 
 
-def write_pdb(path, records, positions, box):
-    """A minimal inspectable PDB of the input coordinates."""
+def write_pdb(path, records, positions, box, protein_id=PROTEIN_ID):
+    """A minimal inspectable PDB of the input coordinates.
+
+    ``protein_id`` labels the REMARK line; callers simulating another
+    protein pass their own id (the design sweep), so the per-sample
+    PDBs record what they contain.
+    """
     residues = residues_table(LAMBDA_COLUMN)
     three_of = residues["three"].to_dict()
-    lines = [f"REMARK   CALVADOS2 pilot input: {PROTEIN_ID} beads on a line"]
+    lines = [f"REMARK   CALVADOS2 pilot input: {protein_id} beads on a line"]
     for i, (record, position) in enumerate(zip(records, positions), start=1):
         one = record["type"]
         base = record.get("base", one)

@@ -276,10 +276,10 @@ def continuation(protein_id, campaign_dir, start_row, count):
 
 
 def regions(x, dimensions, medians=None):
-    """Eight binary region labels from median splits of the given dims.
+    """2**len(dimensions) binary region labels from median splits.
 
     ``medians`` fixes the split points (shape ``(n_dims,)``), e.g. the
-    512-campaign medians when labeling points outside that design;
+    campaign medians when labeling points outside that design;
     otherwise the medians of ``x`` itself.
     """
     # Region labels
@@ -320,6 +320,7 @@ def test_mode(protein, start_row, campaign_dir, out_dir):
     )
     new_active = new_points[:, active]
     labels = regions(new_active, dims, medians=medians)
+    n_regions = 2 ** setting("sampling", "n_dims_split")
     distances = np.linalg.norm(
         new_active[:, None, :] - x_active[None, :, :], axis=-1
     ).min(axis=1)
@@ -343,7 +344,7 @@ def test_mode(protein, start_row, campaign_dir, out_dir):
         "regression_check_passed": checked,
         "split_dimensions": [name for name, _ in ranking[: len(dims)]],
         "split_medians_campaign": medians.tolist(),
-        "region_counts": np.bincount(labels, minlength=8).tolist(),
+        "region_counts": np.bincount(labels, minlength=n_regions).tolist(),
         "distance_to_campaign": {
             "min": float(distances.min()),
             "median": float(np.median(distances)),
@@ -363,7 +364,7 @@ def test_mode(protein, start_row, campaign_dir, out_dir):
     print(
         f"distance to campaign: min {distances.min():.3f} "
         f"median {np.median(distances):.3f} | region occupancy "
-        f"{np.bincount(labels, minlength=8).tolist()}",
+        f"{np.bincount(labels, minlength=n_regions).tolist()}",
         flush=True,
     )
     print(table[["point_id", "region"]].to_string(index=False))
@@ -384,9 +385,16 @@ def region_mode(protein, start_row, campaign_dir, out_dir):
     # LOSO fold RMSEs from the campaign's loso report, worst first.
     # priority = {'fold': -rmse['fold'] ...} = {'3': -1.01, '2': -0.89 ...}
     rmse, priority = fold_rmse_ranking(campaign_dir)
+    n_regions = 2 ** setting("sampling", "n_dims_split")
     if forced_regions:
         forced = [int(value) for value in forced_regions.split(",")]
-        quota = {fold: 0 for fold in range(8)}
+        unknown = [f for f in forced if not 0 <= f < n_regions]
+        if unknown:
+            raise SystemExit(
+                f"config/sampling.yaml: sampling.regions {unknown} outside "
+                f"0..{n_regions - 1} (2**sampling.n_dims_split regions)"
+            )
+        quota = {fold: 0 for fold in range(n_regions)}
         # Ex : Regions {7, 0, 4}; Num points = 20; Each region gets 6
         per_region = n_points // len(forced)
         for fold in forced:
@@ -396,7 +404,7 @@ def region_mode(protein, start_row, campaign_dir, out_dir):
             quota[fold] += 1
     else:
         # quota = {'fold' : 'num_points' ...} = {'0': 2, '1': 2 .... '7': 3}
-        quota = {fold: base_per_region for fold in range(8)}
+        quota = {fold: base_per_region for fold in range(n_regions)}
         # The folds with worst performance (Ex: 4 worst folds) get an extra point.
         for fold in priority[: extra_for_worst]:
             quota[fold] += 1

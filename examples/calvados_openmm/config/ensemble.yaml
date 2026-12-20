@@ -1,0 +1,100 @@
+# The run_design_sweep.py driver: one Sobol design per training protein.
+#
+# Protocol constants verified against the pinned upstream simulate.py
+# (KULL-Centre/papers @ 85979b1b4123b6b5391b617d16551969eda9f56e,
+# 2022/CG-cutoffs-Tesei-et-al/optimization/code/simulate.py lines 60-61
+# and 94-112): equilibration hoomd.run(10000) at dt=0.005 (50 ps),
+# production N_steps = 600*N_save at dt=0.01 with
+# N_save = 3000 if N_res < 100 else int(np.ceil(3e-4*N_res**2)*1000),
+# frames dumped every N_save steps - exactly 600 frames per simulation
+# at 30-370 ps spacing depending on length. Seeds follow the campaign
+# rule md.seed + design-point index (upstream seeds are unseeded
+# np.random.randint(100); a single fixed seed per protein would give
+# every design point the same Langevin noise stream and correlate the
+# GP's training rows).
+
+ensemble:
+  proteins:             # (Required) CALVADOS2 training set, upstream order
+                        # (examples/calvados/M1_24_analysis_scripts/
+                        # train_set_idp_composition.csv). CTD2 is excluded:
+                        # ctd2/campaign_ctd2 covers it (64 x 500 ns). aSyn is
+                        # the c2_rg.csv id of upstream aSyn140
+                        # (proteins.aliases). Every id must exist in
+                        # examples/calvados/c2_rg.csv.
+    - tau35
+    - CAHSD
+    - GHRICD
+    - p532070
+    - Ash1
+    - ColNT
+    - hNL3cyt
+    - SH4UD
+    - Sic1
+    - FhuA
+    - K10
+    - K27
+    - K25
+    - K32
+    - K23
+    - K44
+    - A1
+    - M12FP12Y
+    - P7FM7Y
+    - M9FP6Y
+    - M8FP4Y
+    - M9FP3Y
+    - M10R
+    - M6R
+    - P2R
+    - P7R
+    - M3RP3K
+    - M6RP6K
+    - M10RP10K
+    - M4D
+    - P4D
+    - P8D
+    - P12D
+    - P12E
+    - P7KP12D
+    - P7KP12Db
+    - M12FP12YM10R
+    - M10FP7RP12D
+    - Hst5
+    - Hst52
+    - aSyn
+    - ACTR
+    - RNaseA
+    - p15PAF
+    - CoRNID
+    - PNt
+    - PNtS1
+    - PNtS4
+    - PNtS5
+    - PNtS6
+  n_samples: 32           # (Required) Sobol points per protein: design rows
+                          # 0..n_samples-1 of the seed-2026 sequence (2^5, so
+                          # the scrambled Sobol balance warning never fires)
+  equil_steps: 10000      # (Required) upstream equilibration, 50 ps at
+                          # md.dt_ps/2; md.equil_steps (the 50 ns CTD2
+                          # campaign value) is deliberately not used here
+  n_save_small: 3000      # (Required) upstream N_save for N < 100 residues
+  n_save_coeff: 3.0e-4    # (Required) upstream N_save =
+                          # ceil(n_save_coeff*N^2)*1000 for N >= 100
+  frames_per_sample: 600  # (Required) production steps = 600*N_save; the
+                          # report interval passed to run_sample is N_save
+  max_in_flight: 6        # (Required) submit_ensemble.sh keeps at most this
+                          # many protein arrays in the queue; each array
+                          # throttles itself to 20 concurrent tasks, so 6
+                          # arrays mean at most 120 running jobs
+  time_tier_limits:       # (Required) protein length N -> per-task wall-time
+                          # tier (first N < limit wins); the NO_RESUBMIT
+                          # resume chain backstops overruns
+    - [100, '00:30:00']   # N < 100: 1.8M production steps
+    - [200, '01:00:00']   # N < 200: up to 7.2M steps
+    - [300, '01:30:00']   # N < 300: up to 13.8M steps
+    - [1000000, '02:00:00']  # N >= 300: up to 22.2M steps (N=351)
+  slurm:                  # (Required) per-task resources, mirrors
+                          # protein_job.sh
+    memory: 8G            # (Required) per-task memory
+    cpus: 2               # (Required) OPENMM_CPU_THREADS
+    gpus: 1               # (Required) one GPU per simulation

@@ -56,6 +56,7 @@ import examples.calvados_openmm.fit_protein_gp  # noqa: E402, F401
 from bff.bayes.gaussian_process import LGPCommittee  # noqa: E402
 from bff.bayes.kernels import gaussian_kernel  # noqa: E402
 from examples.calvados_openmm.prepare_priors import beta_prior_columns, tempered_beta
+from examples.calvados_openmm.sample_points import active_columns, parameter_names
 from examples.calvados_openmm.utils import campaign_dir, setting  # noqa: E402
 
 HERE = Path(__file__).resolve()
@@ -71,8 +72,9 @@ def posterior_model():
 
     posterior.model wins (absolute or relative to the example dir);
     null picks the fit directory of the campaign: <campaign>/
-    fit<NNNN[_mean]>/rg_<protein>_12d.lgp, i.e. the tag run_holdout_fit
-    writes for the current fit.test_fraction and fit.mean_spec.
+    fit<NNNN[_mean]>/rg_<protein lc>_<nd>d.lgp - the tag run_holdout_fit
+    writes for the current fit.test_fraction and fit.mean_spec, with
+    <nd> the number of active residues of the protein.
     """
     explicit = setting("posterior", "model")
     if explicit is not None:
@@ -85,8 +87,9 @@ def posterior_model():
     if mean_spec != "data":
         tag += f"_{mean_spec}"
     protein = setting("campaign", "protein")
+    n_active = len(active_columns(parameter_names(), protein))
     return (
-        campaign / f"fit{tag}" / f"rg_{protein.lower()}_12d.lgp"
+        campaign / f"fit{tag}" / f"rg_{protein.lower()}_{n_active}d.lgp"
     )
 
 

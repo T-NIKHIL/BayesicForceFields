@@ -1,33 +1,44 @@
-"""Fit the CTD2 Rg surrogate to the 512-sample Sobol campaign (12-D).
+"""Fit the Rg surrogate of one Sobol campaign (any protein, any size).
 
-Loads ``ctd2/campaign_ctd2/rg_ctd2.pt`` (written by run_protein_campaign), extracts
-the 12 active lambda columns - the residue types present in CTD2's
-sequence; the other 8 columns are pinned at the optimized M1_24 values in
-every sample and therefore carry no information - and fits one BFF GP
-(single committee member) to the 12-dimensional vectors with mean Rg
-(mean over simulation frames) outputs. Reports held-out metrics on a
-random 80/20 split.
+Loads ``<campaign>/rg_<protein lc>.pt`` (written by run_protein_campaign
+or run_design_sweep), extracts the active lambda columns - the residue
+types present in the sequence; the other columns are pinned at the
+optimized M1_24 values in every sample and therefore carry no
+information - and fits one BFF GP (single committee member) to the
+active-dimensional vectors with mean Rg (mean over simulation frames)
+outputs. Reports held-out metrics on a random split.
 
-Outputs in ``campaign_ctd2/fit<NNNN>/`` (NNNN = split tag, e.g. fit8020
-for the default 80/20; pass a fraction to override, e.g. ``0.1`` for
-90/10): the ``.lgp`` model, fit log, split manifest, test predictions
-CSV, metrics.json, and the held-out scatter.
+The campaign: section of config/ is the driver (campaign.protein,
+campaign.name); pointing it at a design-sweep campaign
+(``<lc>/campaign_<lc>``) fits that protein. There are no command-line
+options:
 
-Run from the repository root:
+    fit.mode: 'fit'  runs the held-out fit of run_holdout_fit into
+                     ``<campaign>/fit<NNNN[_mean]>/`` (NNNN = split tag,
+                     e.g. fit8020 for fit.test_fraction 0.2): the .lgp
+                     model, fit log, test predictions CSV, metrics.json,
+                     and the held-out scatter. fit.mean_spec 'linear'
+                     fits the same GP but with a least-squares linear
+                     prior mean of the active lambdas instead of the
+                     constant training mean (see ``linear_mean``); its
+                     outputs land in ``fit<NNNN>_<mean>/`` so the
+                     constant-mean directories stay untouched.
 
-    python -m examples.calvados_openmm.fit_protein_gp                       # 80/20, constant mean
-    python -m examples.calvados_openmm.fit_protein_gp --test-fraction 0.1   # 90/10
-    python -m examples.calvados_openmm.fit_protein_gp --mean linear         # linear prior mean
-    python -m examples.calvados_openmm.fit_protein_gp means                 # mean comparison
+    fit.mode: 'loso' runs the leave-one-region-out validation of
+                     run_folds: the campaign is split into
+                     2**sampling.n_dims_split regions by median splits
+                     of the most Rg-correlated lambdas (sample_points.
+                     split_dimensions), one fold per region, into
+                     ``<campaign>/<fit.loso.out_name>/``. Fold slices
+                     (fit.loso.first_fold/stop_fold) let Slurm array
+                     tasks share one fold set; collect: true reloads
+                     the saved fold models to rebuild the pooled
+                     report without refitting.
 
-``--mean linear`` fits the same GP but with a least-squares linear prior
-mean of the 12 active lambdas instead of the constant training mean
-(see ``linear_mean``); its outputs land in ``fit<NNNN>_<mean>/`` so the
-constant-mean directories stay untouched. ``means`` compares both means
-by leave-one-out over the 20 al20 vectors (sample_points.py); until
-the al20 runs are complete it falls back to a dry run on the same 20
-Sobol rows with their 512-campaign Rg values, exercising the full
-pipeline on real data. See ``mean_comparison`` for the outputs.
+Model and trimmed-dataset names carry the active dimension count,
+``rg_<lc>_<nd>d.{pt,lgp}`` (e.g. rg_ctd2_12d for CTD2, rg_hst5_10d for
+Hst5); learn_protein_posterior resolves the same name for its default
+posterior.model.
 """
 
 import json
@@ -181,66 +192,6 @@ def check_training_rows(model, expected, *, context):
     )
 
 
-def fit_loo(x, y, y_ref, names, spec, out_dir):
-    """Return one held-out prediction and set of length scales per sample."""
-    n = len(x)
-    if n < 2:
-        raise ValueError("fit_loo requires at least two samples")
-
-    generator = torch.Generator().manual_seed(SEED)
-    perm = torch.randperm(n, generator=generator).numpy()
-    indices = np.arange(n)
-    predictions = np.empty(n)
-    lengthscales = []
-
-    for held in indices:
-        train = indices[indices != held]
-
-        # Place the omitted row at BFF's first seeded test position.
-        order = np.empty(n, dtype=int)
-        order[perm] = np.concatenate(([held], train))
-        dataset = QoIDataset(
-            name=f"rg_ctd2_loo_{spec}",
-            X=x[order],
-            y=y[order],
-            y_ref=y_ref,
-            parameter_names=tuple(names),
-            sample_ids=tuple(f"loo_{i:03d}" for i in order),
-            metadata={"mean_spec": spec, "loo_holdout": int(held)},
-        )
-
-        logger = Logger(
-            "fit-lgp", str(out_dir / f"loo_{spec}.log"),
-            mode="w" if held == 0 else "a",
-        )
-
-        model_path = out_dir / f"loo_{spec}_fold{held:02d}.lgp"
-        torch.manual_seed(SEED)
-        with patched_build_mean():
-            model = fit_surrogates(
-                [dataset],
-                model_paths={dataset.name: model_path},
-                means={dataset.name: spec},
-                reuse_models=False,
-                n_hyper_max=N_HYPER_MAX,
-                committee_size=1,
-                test_fraction=1 / n,
-                logger=logger,
-                max_iter=500,
-            )[dataset.name]
-
-        check_training_rows(model, x[train], context=f"fit_loo row {held}")
-        predictions[held] = model.predict(torch.as_tensor(x[[held]])).item()
-        lengthscales.append(model.members[0].hyperparameters["lengthscales"])
-        print(
-            f"  {spec} fold {held + 1}/{n}: predicted "
-            f"{predictions[held]:.4f} nm (observed {y[held, 0]:.4f})",
-            flush=True,
-        )
-
-    return predictions, np.asarray(lengthscales)
-
-
 def record_fold(fold, model, holdout, x, y, *, loso_dir):
     """Verify, predict, and log one fold; appends to the pooled lists."""
     train = np.setdiff1d(np.arange(len(x)), holdout)
@@ -274,7 +225,11 @@ def run_folds(first, last, collect=False, dataset_path=None, out_name=None):
 
     protein = setting("campaign", "protein")
     mean_spec = setting("fit", "mean_spec")
-    dataset = QoIDataset.load(str(dataset_path or (CAMPAIGN / "rg_ctd2.pt")))
+    n_dims_split = setting("sampling", "n_dims_split")
+    n_regions = 2**n_dims_split
+    dataset = QoIDataset.load(
+        str(dataset_path or (CAMPAIGN / f"rg_{protein.lower()}.pt"))
+    )
 
     active = active_columns(dataset.parameter_names, protein)
     names = tuple(dataset.parameter_names[i] for i in active)
@@ -282,15 +237,18 @@ def run_folds(first, last, collect=False, dataset_path=None, out_name=None):
     x = dataset.X[:, active]
     y = dataset.y[:, 0]
 
-    # Returns which of lambdas for the active parameters has the largest correlation with the mean (Rg)
-    # Rg averaged over all 50,000 simulation frames.
+    # Which active lambdas correlate most with the mean Rg (averaged
+    # over all simulation frames).
     dims, ranking = split_dimensions(
         x, names, y=y, plot=loso_dir / "split_dimensions.png")
     labels = regions(x, dims)
-    counts = np.bincount(labels, minlength=8)
+    counts = np.bincount(labels, minlength=n_regions)
 
-    if len(dims) != 3 or len(counts) != 8 or counts.min() < 32:
-        raise ValueError(f"Expected eight regions with at least 32 points: {counts}")
+    if len(dims) != n_dims_split or len(counts) != n_regions or counts.min() < 1:
+        raise ValueError(
+            f"Expected {n_regions} nonempty regions from {n_dims_split} "
+            f"median splits over {len(x)} samples: {counts.tolist()}"
+        )
 
     print(f"Split lambdas: {ranking[:len(dims)]}")
     print(f"Region sizes: {counts.tolist()}")
@@ -320,7 +278,7 @@ def run_folds(first, last, collect=False, dataset_path=None, out_name=None):
             order[perm] = np.concatenate((holdout, train))
 
             trimmed = QoIDataset(
-                name="rg_ctd2_loso",
+                name=f"rg_{protein.lower()}_loso",
                 X=x[order],
                 y=dataset.y[order],
                 y_ref=dataset.y_ref,
@@ -359,14 +317,14 @@ def run_folds(first, last, collect=False, dataset_path=None, out_name=None):
         pooled_obs.append(observed)
         pooled_pred.append(predicted)
 
-    # Only write metrics over all 8 folds.
-    if (first, last) != (0, 8):
+    # Only write metrics over all folds.
+    if (first, last) != (0, n_regions):
         return
 
     observed = np.concatenate(pooled_obs)
     predicted = np.concatenate(pooled_pred)
     sample_indices = np.concatenate(
-        [np.flatnonzero(labels == fold) for fold in range(8)]
+        [np.flatnonzero(labels == fold) for fold in range(n_regions)]
     )
     pooled = regression_metrics(observed, predicted)
 
@@ -397,13 +355,16 @@ def run_loso_from_settings():
     collect = setting("fit", "loso", "collect")
     dataset = setting("fit", "loso", "dataset")
     out_name = setting("fit", "loso", "out_name")
-    if not 0 <= first < stop <= 8:
+    n_regions = 2 ** setting("sampling", "n_dims_split")
+    if not 0 <= first < stop <= n_regions:
         raise SystemExit(
-            "settings.yaml: fit.loso requires 0 <= first_fold < stop_fold <= 8"
+            f"config/fit.yaml: fit.loso requires "
+            f"0 <= first_fold < stop_fold <= {n_regions}"
         )
-    if collect and (first, stop) != (0, 8):
+    if collect and (first, stop) != (0, n_regions):
         raise SystemExit(
-            "settings.yaml: fit.loso.collect requires all eight folds"
+            f"config/fit.yaml: fit.loso.collect requires all "
+            f"{n_regions} folds"
         )
     run_folds(first,
               stop,
@@ -427,16 +388,15 @@ def run_holdout_fit():
     torch.set_num_threads(4)
     fit_dir.mkdir(parents=True, exist_ok=True)
 
-    dataset = QoIDataset.load(str(CAMPAIGN / "rg_ctd2.pt"))
+    dataset = QoIDataset.load(str(CAMPAIGN / f"rg_{protein.lower()}.pt"))
     n = dataset.n_samples
     active = active_columns(dataset.parameter_names, protein)
     active_names = tuple(dataset.parameter_names[i] for i in active)
     x = dataset.X[:, active]
     y = dataset.y[:, 0]
+    tag_nd = f"{len(active)}d"
 
     print(f"dataset: {n} samples, {len(active)}/20 active parameters")
-    if n != 512:
-        print(f"warning: expected 512 samples, got {n}")
 
     indices = torch.randperm(n, generator=torch.Generator().manual_seed(SEED))
     n_test = int(n * fraction)
@@ -455,17 +415,24 @@ def run_holdout_fit():
         metadata={
             **dataset.metadata,
             "active_columns": active,
-            "note": "20-column campaign trimmed to the 12 sampled residues",
+            "note": (
+                "20-column campaign trimmed to the "
+                f"{len(active)} sampled residues"
+            ),
         },
     )
-    trimmed.write(str(fit_dir / "rg_ctd2_12d.pt"))
+    trimmed.write(str(fit_dir / f"rg_{protein.lower()}_{tag_nd}.pt"))
 
     torch.manual_seed(SEED)
-    logger = Logger("fit-lgp", str(fit_dir / "rg_ctd2_12d.log"), mode="w")
+    logger = Logger(
+        "fit-lgp", str(fit_dir / f"rg_{protein.lower()}_{tag_nd}.log"), mode="w"
+    )
     with patched_build_mean():
         model = fit_surrogates(
             [trimmed],
-            model_paths={trimmed.name: fit_dir / "rg_ctd2_12d.lgp"},
+            model_paths={
+                trimmed.name: fit_dir / f"rg_{protein.lower()}_{tag_nd}.lgp"
+            },
             means={trimmed.name: mean_spec},
             reuse_models=False,
             n_hyper_max=N_HYPER_MAX,
@@ -490,10 +457,12 @@ def run_holdout_fit():
         "n_hyper_max": N_HYPER_MAX,
         "test": regression_metrics(observed, predicted),
         "baseline_train_mean": regression_metrics(observed, baseline),
-        "units": "nm (mass-weighted Rg, mean over simulation frames, 500 ns)",
+        "units": "nm (mass-weighted Rg, mean over simulation frames)",
     }
 
-    for name, key in (("GP", "test"), ("training-mean baseline", "baseline_train_mean")):
+    for name, key in (
+        ("GP", "test"), ("training-mean baseline", "baseline_train_mean")
+    ):
         block = metrics[key]
         print(
             f"{name}: RMSE {block['rmse_nm']:.4f} nm, "
@@ -523,7 +492,7 @@ def run_holdout_fit():
     axis.set_xlabel("observed mean Rg (nm)")
     axis.set_ylabel("predicted mean Rg (nm)")
     axis.set_title(
-        f"CTD2 held-out ({test_pct}%, mean {mean_spec}): "
+        f"{protein} held-out ({test_pct}%, mean {mean_spec}): "
         f"RMSE {metrics['test']['rmse_nm']:.3f} nm, "
         f"R2 = {metrics['test']['r2']:.2f}"
     )
@@ -541,7 +510,7 @@ def main():
         run_holdout_fit()
     else:
         raise SystemExit(
-            f"settings.yaml: invalid fit.mode {mode}. Expected 'fit' or 'loso'."
+            f"config/fit.yaml: invalid fit.mode {mode}. Expected 'fit' or 'loso'."
         )
 
 

@@ -2,7 +2,7 @@
 
 posterior:
   model: null           # (Required) committee .lgp to learn against; null =
-                        # <campaign>/fit<NNNN[_mean]>/rg_<protein>_12d.lgp
+                        # <campaign>/fit<NNNN[_mean]>/rg_<lc>_<nd>d.lgp
   prior: normal         # (Required) 'normal', 'uniform', or 'beta'
   prior_exponent: 1.0   # (Required) tempering exponent of the lambda prior
                         # (calvados paper: 0.05); the likelihood is never tempered

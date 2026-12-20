@@ -111,14 +111,17 @@ def run_sample(
     protein_id,
     out_dir,
     equil_steps,
-    prod_steps
+    prod_steps,
+    report_interval=None,
 ):
     """One Sobol trajectory; caches to out_dir/vec_<index>/.
 
     Defaults reproduce the CTD2 parent campaign exactly (campaign_ctd2,
     50 ns equilibration + 500 ns production at friction 0.01); other
     proteins and protocols pass protein_id/out_dir/steps. Equilibration
-    steps are discarded.
+    steps are discarded. ``report_interval`` overrides the campaign's
+    frame spacing in steps (the design sweep passes each protein's
+    upstream N_save); None keeps the campaign behavior.
 
     Heavy files (checkpoint, DCD) live in the node-local scratch when
     running under Slurm so the shared filesystem sees only rg.txt and
@@ -152,7 +155,7 @@ def run_sample(
     # parameters are defined in run_pilot_openmm.py.
     rp.add_pair_force(system, particle_records, kappa, lB, RT)
     positions = rp.input_positions(particle_records)
-    rp.write_pdb(sample_dir / pdb_name, particle_records, positions, box)
+    rp.write_pdb(sample_dir / pdb_name, particle_records, positions, box, protein_id)
     topology = rp.build_topology(particle_records, sequence)
 
     integrator = mm.LangevinMiddleIntegrator(
@@ -196,9 +199,10 @@ def run_sample(
     integrator.setStepSize(DT)
     # .dcd stored on scratch
     dcd_path = scratch / f"{prefix}.dcd"
-    # Report metrics
+    # Report metrics; the sweep passes each protein's upstream N_save.
+    interval = REPORT_INTERVAL if report_interval is None else report_interval
     simulation.reporters.append(
-        app.DCDReporter(str(dcd_path), REPORT_INTERVAL, append=resumed)
+        app.DCDReporter(str(dcd_path), interval, append=resumed)
     )
     # Save checkpoint
     simulation.reporters.append(
