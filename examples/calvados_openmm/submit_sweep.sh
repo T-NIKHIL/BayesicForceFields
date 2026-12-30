@@ -1,8 +1,9 @@
 #!/bin/bash
 # The design-sweep submission driver; run inside tmux on the login node.
 #
-# Submits one Slurm array per protein (config/ensemble.yaml, upstream
-# order) and keeps at most ensemble.max_in_flight arrays in the queue.
+# Submits one Slurm array per protein (the sweep block of
+# config/campaign.yaml, sweep mode = campaign.proteins defined, upstream
+# order) and keeps at most campaign.max_in_flight arrays in the queue.
 # Each array throttles itself to 20 concurrent tasks (--array=1-32%20,
 # the CTD2 campaign's throttle), so max_in_flight=6 means at most 120
 # running jobs; the whole sweep queues at most 6 x 32 = 192 tasks, far
@@ -12,9 +13,9 @@
 # the driver (the per-sample NO_RESUBMIT files stop the job chains).
 #
 # Stage first (writes job.sh per protein):
-#   python -m examples.calvados_openmm.run_design_sweep
+#   python -m examples.calvados_openmm.stage_design_sweep
 # Then, in tmux:
-#   bash examples/calvados_openmm/submit_ensemble.sh
+#   bash examples/calvados_openmm/submit_sweep.sh
 
 set -euo pipefail
 
@@ -29,10 +30,14 @@ export PYTHONPATH="$REPO"
 
 read_config() {
     python -c \
-        "from examples.calvados_openmm.utils import setting; v = setting('ensemble', '$1'); print(' '.join(v) if isinstance(v, list) else v)"
+        "from examples.calvados_openmm.utils import setting; v = setting('campaign', '$1'); print(' '.join(v) if isinstance(v, list) else v)"
 }
 
 PROTEINS=($(read_config proteins))
+if [ -z "${PROTEINS[*]:-}" ]; then
+    echo "submit_sweep.sh: campaign.proteins is empty; define it to sweep" >&2
+    exit 1
+fi
 N_SAMPLES=$(read_config n_samples)
 MAX_ARRAYS=$(read_config max_in_flight)
 THROTTLE=20   # concurrent tasks per array (job.sh's %20)
@@ -47,8 +52,10 @@ for protein in "${PROTEINS[@]}"; do
     fi
     lower="${protein,,}"
     out_dir="$CALVADOS_OPENMM/$lower/campaign_$lower"
-    if [ ! -f "$out_dir/job.sh" ]; then
-        echo "$(date +%H:%M) $protein: not staged, skipping"
+    job="$out_dir/job.sh"
+    if [[ -f "$out_dir/sweep_job.sh" ]]; then job="$out_dir/sweep_job.sh"; fi
+    if [[ ! -f "$job" ]] || grep -q 'calvados_openmm\.run_design_sweep' "$job"; then
+        echo "$protein: run stage_design_sweep first, skipping"
         continue
     fi
     # find (not a glob): a fresh protein has no vec_ dirs yet, and an
@@ -71,7 +78,7 @@ for protein in "${PROTEINS[@]}"; do
         sleep 60
     done
     echo "$(date +%H:%M) submitting $protein ($n_done/$N_SAMPLES done)"
-    sbatch --array=1-"$N_SAMPLES"%"$THROTTLE" "$out_dir/job.sh"
+    sbatch --array=1-"$N_SAMPLES"%"$THROTTLE" "$job"
     sleep 60
 done
 

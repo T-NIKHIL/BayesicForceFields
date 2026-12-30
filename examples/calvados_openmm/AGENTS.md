@@ -1,147 +1,84 @@
-# Guidance for AI agents in examples/calvados_openmm
+# Working in calvados_openmm
 
-Complements the repository-root `AGENTS.md`; rules there apply here too.
-This example reproduces CALVADOS2 (upstream M1_24, HOOMD) in OpenMM and
-wraps it in BFF sampling/fitting/learning stages.
+Follow the [repository guidance](../../AGENTS.md). The [README](README.md)
+covers running the example. Keep changes focused and preserve local work.
 
-## Configuration architecture
+## Protect campaigns
 
-- The **`config/` directory is the only input source** for every script:
-  `run_pilot_openmm.py`, `sample_points.py`, `run_protein_campaign.py`,
-  `fit_protein_gp.py`, `learn_protein_posterior.py`, and the qoi modules.
-  One yaml per top-level section (`sobol.yaml`, `md.yaml`,
-  `forcefield.yaml`, `campaign.yaml`, `sampling.yaml`, `fit.yaml`,
-  `posterior.yaml`, `proteins.yaml`, `qoi.yaml`); `utils.py` merges them
-  into one mapping, so `utils.setting("md", "dt_ps")` is unchanged. A
-  missing key must fail with the dotted key and the owning file
-  (`config/md.yaml: missing constant 'md.dt_ps'`), never a bare
-  KeyError. A top-level section defined in two files is a hard error.
-  Every key is marked (Required)/(Optional) in its comment - keep those
-  markers accurate when adding or moving keys.
-- **No argparse anywhere** (sole exception: `plot.py`'s standalone CLI).
-  Mode selection lives in the yaml (`sampling.mode` = design/test/region,
-  `fit.mode` = fit/loso). Do not reintroduce option flags for things the
-  yaml already defines; delete retired flag code outright rather than
-  commenting it out.
-- The `campaign:` section (config/campaign.yaml) drives
-  `run_protein_campaign.py` (protein, name, points_csv, compare_to). The
-  script's only command-line input is bare integer sample indices (the
-  Slurm array-task entry point).
-- `campaign.name` resolves as a path **relative to the example directory**
-  (`utils.EXAMPLE_DIR`; absolute wins; null =
-  `<protein lc>/campaign_<protein lc>`) - the same rule in
-  `utils.campaign_dir()`, `sample_points.main()`, and
-  `fit_protein_gp.CAMPAIGN`. Never reintroduce per-script resolution.
-  yaml paths in general resolve against `EXAMPLE_DIR`, not the config
-  files' location.
-- Mode functions read their knobs from the yaml at call time
-  (`sample_points.design_mode/test_mode/region_mode`,
-  `fit_protein_gp.run_holdout_fit/run_loso_from_settings`) and take
-  paths as plain arguments - keep that shape; hidden defaults that reload
-  datasets (the old `split_dimensions(y=None)` behavior) are gone on
-  purpose.
+- Treat campaign directories and run outputs as user data. Never clean,
+  overwrite, delete or commit them. Preserve historical `job.sh` files,
+  including old invocations in comments. Avoid broad globs across campaign
+  trees. See [the previous data loss incident](MISTAKES.md).
+- Keep [ctd2_old/](ctd2_old/README.md) read-only. Its one-letter versus
+  three-letter column mismatch created four phantom posterior dimensions
+  and pinned four residues incorrectly. Never run new jobs there.
+- Preserve `campaign.sobol.seed` (2026) and `campaign.forcefield` for existing
+  designs. Use a separate campaign for changed physics or MD settings.
+  Allow analysis settings to differ between campaigns without drift checks.
 
-## Column order: three-letter sorted, everywhere
+## Configuration and commands
 
-`sobol_points()` fills design columns in `parameter_names()` order
-(three-letter codes sorted); all consumers label columns with those
-names. This is load-bearing: the committed `ctd2_old` campaigns were
-generated with a one-letter/three-letter mismatch (see
-`ctd2_old/README.md`) - 4 phantom posterior dimensions, 4 residues
-pinned at wrong constants. Protect it:
+- `config/campaign.yaml` is the only driver. Keep `sobol`, `forcefield` and
+  `md` nested under `campaign`. Reject separate files for these sections.
+  Use `campaign.n_samples` everywhere. A sweep requires a nonempty
+  `campaign.proteins` list. Keep required and optional YAML comments accurate.
+- Use `utils.setting("campaign", "md", "dt_ps")` for driver values.
+  Only driver constants may be read at import time. `utils.set_campaign`
+  selects a directory. Inside analysis functions, `utils.setting("fit", "seed")`
+  reads that directory's `config/fit.yaml` directly. Never merge, cache or
+  fall back to templates. Standalone QoI scripts use `config/qoi.yaml`.
+- Use `utils.copy_config` to copy only `fit.yaml`, `posterior.yaml`, `qoi.yaml`
+  and `sampling.yaml` on first staging. Preserve existing copies. Keep copies
+  in QoI outputs and `test`/`region` sampling outputs. Skip them for `design`.
+- Use `pathlib.Path`. Resolve relative YAML paths from `utils.EXAMPLE_DIR`.
+  Accept a bare protein ID, relative campaign path or absolute campaign path.
+  Keep the `campaign_<lowercase id>` naming convention and use
+  `campaign_protein_from_dir`. Preserve case-sensitive IDs from `c2_rg.csv`
+  and suggest the correct case on lookup errors.
+- Keep region MD in numbered siblings such as `campaign_<id>_region_01`
+  and independent test MD in `campaign_<id>_test`. Both the
+  single-protein runner and Slurm worker use `utils.md_output_dir`.
+  The design sweep always uses the original `campaign_<id>` directory.
+- Keep command arguments positional. `stage_design_sweep.py` takes no
+  arguments and only stages designs. `run_protein_campaign.py` runs MD
+  for a protein ID and optional zero-based indices. Analysis takes a campaign.
+  Keep modes, `points_csv` and
+  `compare_to` in YAML. Only `plot.py` has its own option flags.
+- Read mode settings at call time and pass paths explicitly. Avoid hidden
+  dataset reloads. Errors should name the script, protein or sample, and
+  the offending key or path.
 
-- Never match columns by position in a differently-sorted residue list;
-  match by name (`active_columns` in `sample_points.py`).
-- `run_protein_campaign.check_pinned_columns` guards every campaign
-  (absent residues pinned at their own optimized lambda, tolerance from
-  the source's precision). Do not weaken it.
-- `SOBOL_SEED` is baked into every committed design; never change it.
+## Model and sampling
 
-## The ctd2_old record
+- Read `fit.region_rounds` from the original campaign. Combine only the
+  listed rounds with the design. Keep independent test data separate.
+  Rank λ columns and compute median splits on the original Sobol design
+  only. Apply those boundaries to all LOSO, region and test rows. Use the
+  selected rounds for GP fits, LOSO and posterior model lookup.
+  Preserve earlier outputs and continue after the highest
+  `rows_consumed_through` recorded in the selection reports.
 
-`ctd2_old/` holds the pre-spring-cleaning campaigns. They were generated by
-the defective `sobol_points()` (columns placed in one-letter order but
-labeled in three-letter order - 4 phantom dimensions in the posterior, 4
-residues pinned at wrong constants); `ctd2_old/README.md` documents the
-exact permutation, what it invalidates, and why the data is still an
-interpretable record. Fresh campaigns use the corrected three-letter
-generator plus the campaign-side guard, and are never written into
-`ctd2_old/`.
+- Use `utils.md_protocol` for production steps and report interval. Require
+  exactly one complete group under `campaign.md`. The length-scaled group
+  uses `n_save_small`, `n_save_coeff` and `frames_per_sample`. The explicit
+  group uses `prod_steps` and `report_interval`. Both drivers share
+  `equil_steps`, `checkpoint_interval` and `progress_interval`.
+- Generate and label all 20 λ columns in `parameter_names()` order, sorted
+  by three-letter code. Match by name with `active_columns`. Preserve
+  `check_pinned_columns`, its precision-based tolerance for absent residues
+  and the Sobol continuation check against `sobol_points.txt`.
+- Keep the 70-scale Beta prior fit and prior accessors in `prepare_priors.py`.
+  Use `beta_prior_columns` and `tempered_beta` directly. Preserve the
+  `priors.json` format and compatibility with both `load_priors` readers.
+- Prefer short, direct Python 3.10 code. Follow Ruff's 88-column limit.
+  Keep scripts independent. Repeated constants are fine. Import OpenMM
+  pair math from `run_pilot_openmm` and use shared helpers without wrappers.
 
-## Things that must never change retroactively
+## Validation
 
-- `sobol.seed` (regenerates every design; continuation checks compare
-  against committed `sobol_points.txt`)
-- the whole `forcefield:` section (pair physics)
-
-A change to any of them silently invalidates continuation and regression
-checks. The campaign directory choice is likewise frozen per campaign:
-completed campaigns (`ctd2_old/`) are records, not scratch - never write
-new runs into them.
-
-## Priors
-
-`prepare_priors.py` owns prior generation and the prior accessors
-(`beta_parameters`, `StickinessPrior`, `load_priors`, `beta_prior_columns`,
-`tempered_beta`); it fits the 70 hydrophobicity scales (upstream
-`selHPS.csv`) in the three-letter order and writes
-`generated/priors/priors.json`. `learn_protein_posterior` imports
-`beta_prior_columns`/`tempered_beta` from it directly - reference the
-functions at their use sites, keep no local wrappers, and keep the
-priors.json format byte-compatible with `examples/calvados`'s (both
-`load_priors` implementations must read either file).
-
-## Provenance copies
-
-- `run_protein_campaign` copies the whole `config/` directory into the
-  campaign directory on first run and never overwrites an existing copy
-  (`utils.copy_config`).
-- `sample_points` copies it into test/region out_dirs (not design); the
-  qoi modules copy it into their output dirs the same way.
-Keep all of these behaviors; the copies are the record of what a run
-used. `copy_config` is the single helper - do not hand-roll file copies.
-
-## Physics regression checks
-
-After any change to the pair math (`run_pilot_openmm.PAIR_ENERGY`,
-`build_pilot.ashbaugh_hatch`/`yukawa`, cutoffs, bond parameters):
-
-1. `build_pilot` must regenerate `validate/table_H-Y.xvg` byte-identically
-   and reproduce `validate/expected_energy.txt`.
-2. `run_pilot_openmm.single_point_check()` must agree within 1e-4 kJ/mol.
-
-Verify these in memory (import the modules, run the check) before claiming
-anything works. Never claim a real MD run succeeded when only the staging
-was exercised; mock `run_sample` for campaign dry-runs and keep scratch
-files under a temp directory, not the repo (this includes any test
-directories created inside the example - remove them before finishing).
-
-## Script independence (user preference)
-
-Duplicated module-level constants across scripts are acceptable and
-intended - the user prefers scripts that stand alone. Do not centralize
-constants beyond the `config/` files, and do not deduplicate the physics
-*functions*: the pair math lives once in `run_pilot_openmm` (validated by
-the two-bead check) and is imported, never copied. Small shared helpers
-(`utils.setting`, `utils.campaign_dir`, the prior accessors in
-`prepare_priors`) are the exceptions the user asked for: reference them
-directly at use sites instead of writing local wrapper functions.
-
-## Provenance files
-
-`job.sh` inside completed campaign directories documents the historical
-flag-based invocations as comments. Keep them as records; do not modernize
-or delete them, and do not resurrect removed CLI flags in them.
-
-## Style
-
-- Python 3.10-compatible; ruff clean per the repo `pyproject.toml`
-  (line length 88). Do not leave commented-out code behind.
-- Errors name the script, the protein/sample, and the key or path.
-  Protein ids from `c2_rg.csv` are case-sensitive; unknown ids should be
-  suggested case-corrected (see `protein_record`/`protein_fasta`).
-- pathlib everywhere; yaml paths resolve relative to the example directory.
-- Minimize the number of functions; prefer direct, human-readable code
-  over delegation layers.
-- Run outputs are user data: never delete, overwrite, or "clean" campaign
-  directories, and never commit them.
+- Test public behavior and mock `run_simulation` for campaign dry runs. Keep
+  scratch data outside the repository. Report staging and real MD separately.
+- After changing pair math, cutoffs or bonds, check in memory that
+  `build_pilot` reproduces `validate/table_H-Y.xvg` byte for byte and
+  matches `validate/expected_energy.txt`. Verify `run_pilot_openmm.single_point_check`
+  agrees within 1e-4 kJ/mol.

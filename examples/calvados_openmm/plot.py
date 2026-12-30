@@ -1,31 +1,14 @@
-"""Parity plots (observed vs predicted) with per-group metrics.
+"""Plot Rg convergence from MD or observed versus predicted values from CSV.
 
-One figure, one model: points grouped by a set label (e.g. train/test)
-colored consistently (train = blue, test = orange, other groups cycle),
-each group's legend entry carrying its n, RMSE, and R2, with the 1:1
-reference line and equal axes. Any QoI, any split - the caller supplies
-the arrays or a CSV.
+    python -m examples.calvados_openmm.plot --rg actr/campaign_actr --out rg.png
+    python -m examples.calvados_openmm.plot --csv test_predictions.csv \\
+        --observed-col observed_rg_nm --predicted-col predicted_rg_nm \\
+        --out parity.png
 
-Library use:
-
-    from examples.calvados_openmm.parity_plot import parity_plot
-
-    parity_plot(observed, predicted, "parity.png",
-                set_labels=np.array(["train"] * 20 + ["test"] * 20),
-                title="...", annotation="...")
-
-CLI use (a predictions table with observed/predicted columns and an
-optional set column):
-
-    python -m examples.calvados_openmm.parity_plot \\
-        --csv predictions.csv --out parity.png \\
-        --x-label "observed Rg (nm)" --y-label "predicted Rg (nm)" \\
-        --title "..." --annotation "..."
-
-The set column accepts any labels; 'train'/'test' fix the canonical
-colors, anything else cycles the tab palette.
+Use parity_plot() for arrays and plot_split_dimensions() for LOSO correlations.
 """
 
+import textwrap
 from pathlib import Path
 
 import matplotlib
@@ -34,7 +17,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-import textwrap  # noqa: E402
 
 GROUP_COLORS = {"train": "tab:blue", "test": "tab:orange"}
 FALLBACK_COLORS = ["tab:green", "tab:red", "tab:purple", "tab:brown"]
@@ -57,25 +39,72 @@ def metrics(observed, predicted):
         "max_abs_error": float(np.max(np.abs(residual))),
     }
 
-def plot_split_dimensions(plot_path, correlations, order, ranking, n_dims):
-    """The correlation bar chart; split dimensions highlighted."""
-    figure, axis = plt.subplots(figsize=(6.5, 4.8))
-    colors = [
-        "tab:red" if rank < n_dims else "tab:blue"
-        for rank in range(len(order))
-    ]
-    bars = axis.barh(
-        range(len(order)), correlations[order], color=colors, height=0.7
+
+def plot_rg_convergence(campaigns, out_file, title=None):
+    """Compare running Rg means and equal-length halves for each trajectory."""
+    fig, axes = plt.subplots(
+        len(campaigns), 2, figsize=(11, 3 * len(campaigns)),
+        squeeze=False, sharey="col", layout="constrained",
     )
-    axis.set_yticks(range(len(order)))
-    axis.set_yticklabels([name for name, _ in ranking])
+    if title:
+        fig.suptitle(title, fontweight="bold")
+    try:
+        for folder, (trace, shift) in zip(campaigns, axes):
+            paths = sorted(folder.glob("vec_*/rg.txt"))
+            if not paths:
+                raise ValueError(f"{folder}: no vec_*/rg.txt files")
+            indices = [int(p.parent.name.removeprefix("vec_")) for p in paths]
+            changes = np.empty(len(paths))
+            for i, path in enumerate(paths):
+                rg = np.loadtxt(path, ndmin=1)
+                half = len(rg) // 2
+                if rg.ndim != 1 or not half or not np.isfinite(rg).all():
+                    raise ValueError(f"{path}: expected at least two finite Rg values")
+                changes[i] = rg[-half:].mean() - rg[:half].mean()
+                frames = np.arange(1, len(rg) + 1)
+                trace.plot(frames, rg.cumsum() / frames, color="#517b97", alpha=0.45)
+
+            worst = np.argmax(abs(changes))
+            label = f"{paths[worst].parent.name} ({changes[worst]:+.3f} nm)"
+            trace.lines[worst].set(
+                color="#bf4826", alpha=1, lw=2, zorder=3, label=label,
+            )
+            trace.legend(fontsize=9)
+            trace.set(
+                title=folder.name, ylabel="Running mean Rg (nm)",
+                xlabel="Production frame",
+            )
+            shift.axhline(0, color="0.5", lw=1)
+            shift.scatter(indices, changes, color="#517b97")
+            shift.scatter(indices[worst], changes[worst], color="#bf4826", zorder=3)
+            shift.locator_params(axis="x", integer=True)
+            median = np.median(abs(changes))
+            shift.set(
+                title=f"Median |ΔRg| = {median:.3f} nm", ylabel="ΔRg (nm)",
+                xlabel="Sample index   ·   ΔRg = second half − first half",
+            )
+            print(
+                f"{folder.name}  n={len(paths)}  median |ΔRg| {median:.3f} nm  "
+                f"largest change {label}"
+            )
+        fig.savefig(out_file, dpi=160)
+    finally:
+        plt.close(fig)
+
+
+def plot_split_dimensions(plot_path, ranking, n_dims):
+    """Highlight the λ columns used for region splits."""
+    names, correlations = zip(*ranking)
+    figure, axis = plt.subplots(figsize=(6.5, 4.8))
+    colors = ["tab:red" if i < n_dims else "tab:blue" for i in range(len(names))]
+    bars = axis.barh(names, correlations, color=colors, height=0.7)
     axis.invert_yaxis()
     axis.axvline(0, color="black", linewidth=0.8)
-    axis.set_xlabel("Pearson correlation with mean Rg (512 samples)")
+    axis.set_xlabel("Pearson correlation with mean Rg")
     axis.set_title(
-        "Active lambdas vs mean Rg\n(red = region-split dimensions)"
+        "Original Sobol design · λ vs mean Rg\n(red = region-split dimensions)"
     )
-    for bar, value in zip(bars, correlations[order]):
+    for bar, value in zip(bars, correlations):
         offset = -0.02 if value < 0 else 0.02
         axis.text(
             value + offset, bar.get_y() + bar.get_height() / 2,
@@ -83,13 +112,14 @@ def plot_split_dimensions(plot_path, correlations, order, ranking, n_dims):
             ha="right" if value < 0 else "left", fontsize=8,
         )
     axis.set_xlim(
-        min(correlations.min(), 0) * 1.15,
-        max(correlations.max(), 0) * 1.15,
+        min(min(correlations), 0) * 1.15,
+        max(max(correlations), 0) * 1.15,
     )
     figure.tight_layout()
     figure.savefig(plot_path, dpi=160)
     plt.close(figure)
     print(f"split-dimension plot: {plot_path}", flush=True)
+
 
 def parity_plot(
     observed,
@@ -191,10 +221,11 @@ def parse_args():
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Parity plot (observed vs predicted) with per-group "
-                    "metrics from a predictions CSV.",
+        description="Plot Rg convergence or prediction parity.",
     )
-    parser.add_argument("--csv", required=True, help="predictions table")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--csv", help="predictions table")
+    source.add_argument("--rg", nargs="+", type=Path, help="MD campaign directories")
     parser.add_argument("--observed-col", default="observed")
     parser.add_argument("--predicted-col", default="predicted")
     parser.add_argument(
@@ -211,6 +242,9 @@ def parse_args():
 
 def main():
     args = parse_args()
+    if args.rg:
+        plot_rg_convergence(args.rg, args.out, args.title)
+        return
     observed, predicted, set_labels = load_table(
         args.csv, args.observed_col, args.predicted_col, args.set_col
     )

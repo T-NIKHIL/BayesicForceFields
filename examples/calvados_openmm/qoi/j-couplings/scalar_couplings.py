@@ -13,7 +13,7 @@ from pathlib import Path
 import mdtraj as md
 import numpy as np
 
-from ...utils import EXAMPLE_DIR, SETTINGS_FILES, copy_config, setting
+from ...utils import EXAMPLE_DIR, config_file, copy_config, setting
 
 
 def cg_topology(path):
@@ -222,7 +222,7 @@ def main():
         if not value:
             raise ValueError(
                 f"scalar_couplings: set qoi.scalar_couplings.{key} in "
-                f"{SETTINGS_FILES['qoi']}"
+                f"{config_file('qoi')}"
             )
         path = (EXAMPLE_DIR / Path(value)).resolve()
         if not path.is_file():

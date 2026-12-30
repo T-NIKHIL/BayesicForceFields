@@ -1,165 +1,303 @@
-# CALVADOS2 IDP simulations in OpenMM, driven by BFF
+# CALVADOS2 in OpenMM
 
-Single-bead CALVADOS2 models of intrinsically disordered proteins, implemented
-directly as OpenMM custom forces, wrapped in a BFF workflow:
+This example uses OpenMM to simulate intrinsically disordered proteins.
+It varies residue stickiness (λ), fits a Gaussian process (GP) to the mean
+radius of gyration (Rg) computed from simulations, then performs posterior
+learning to infer the distribution of λ values for each amino acid.
 
-(1) lambda (stickiness) sampling campaigns
-(2) GP surrogate fits, and
-(3) posterior learning.
+## Code layout
 
-Here we use OpenMM but the physics reproduces the upstream KULL-Centre M1_24 simulation
-(`simulate.py`, HOOMD + azplugins) exactly. The CG model and potentials used
-are as follows :
 
-- one bead per residue, terminal beads X (+1 e, +2 Da) and Z (-1 e, +16 Da)
-- **Ashbaugh-Hatch pair energy**, **arithmetic sigma/lambda mixing**, **energy-shifted
-  at 2.4 nm**; **Yukawa (Debye-Huckel) electrostatics, energy-shifted at 4.0 nm**
-- harmonic bonds k = 8033 kJ/mol/nm^2, r0 = 0.38 nm; bonded pairs excluded
-- Langevin dynamics, dt 0.01 ps (equilibration at dt/2), friction 0.01 ps^-1
 
-Residue parameters come from the checksum-verified upstream `residues.csv`
-via `examples/calvados/fetch_data.py`. Protein metadata (sequence,
-experimental Rg, temperature, ionic strength, pH) comes from
-`examples/calvados/c2_rg.csv`; **protein ids are case-sensitive** (`CTD2`,
-not `ctd2`).
+## Workflow
 
-## Configuration: the config/ directory is the driver
+```text
+stage_design_sweep.py        Stage Sobol designs, configs and Slurm jobs
+        │
+        ▼
+run_protein_campaign.py      Run MD for one protein's staged Sobol points
+        │
+        ▼
+fit_protein_gp.py            Fit GPs and measure error by region (loso)
+        │
+        ▼
+sample_points.py             Choose new λ values in poorly predicted regions (region)
+        │
+        ▼
+run_protein_campaign.py      Run MD for the selected points to obtain Rg
+        │
+        ▼
+fit_protein_gp.py            Add completed rounds and refit (fit)
+        │                    Repeat LOSO and selection for another round
+        ▼
+sample_points.py             Draw fresh Sobol points for independent testing (test)
+        │
+        ▼
+run_protein_campaign.py      Run MD for the test points
+        │
+        ▼
+Check predictions (manual)   Compare GP predictions with the test MD results
+        │
+        ▼
+learn_protein_posterior.py   Infer λ values using the tested GP and experimental Rg
+```
 
-The `config/` directory is the only input source for every script in this
-example: one yaml file per top-level section (`sobol.yaml`, `md.yaml`,
-`forcefield.yaml`, `campaign.yaml`, `sampling.yaml`, `fit.yaml`,
-`posterior.yaml`, `proteins.yaml`, `qoi.yaml`). `utils.py` merges them, so
-scripts read dotted keys (`setting("md", "dt_ps")`). 
+**Every new set of points needs MD.** The region results improve the fit.
+Keep the fresh Sobol test results separate so they measure how well the
+refitted GP predicts unseen simulations.
 
-`config/campaign.yaml` drives `run_protein_campaign.py`:
+## Worked example for tau35
+
+Run commands from the **repository root** with `conda activate bff`.
+If you already have `sobol_points.txt`, `rg_tau35.pt` and matching
+`loso/metrics.json`, start at step 3.
+
+### 1. Stage the sweep and run MD
+
+Use the case-sensitive protein IDs
+in [c2_rg.csv](../calvados/c2_rg.csv). The current
+[driver](config/campaign.yaml) lists 50 proteins and 32 samples per protein.
+
+```bash
+python -m examples.calvados_openmm.stage_design_sweep          # stage all proteins
+python -m examples.calvados_openmm.run_protein_campaign tau35  # run tau35 locally
+```
+
+Staging takes no arguments. With `campaign.points_csv: null`, the second
+command reads the saved `sobol_points.txt`. To run only the first two rows, append
+`0 1` after `tau35`. Wait for all 32 samples to finish before fitting.
+
+For the full sweep on Aurum, run `bash examples/calvados_openmm/submit_sweep.sh`
+inside tmux after staging. **Each Slurm array task runs one sample.**
+New jobs use `sweep_job.sh.in` and the shared worker `protein_job.sh`.
+The worker resubmits unfinished tasks unless the sample has a `NO_RESUBMIT`
+marker. Sweep jobs always use the staged Sobol design, even when a CSV is
+configured for a separate run. If an old `job.sh` calls the retired runner,
+rerun staging to create `sweep_job.sh` alongside it. Submission and retries
+use the new script and leave the historical one intact.
+
+On Aurum, check progress from the repository root with the `bff` environment active.
+
+```bash
+python -m examples.calvados_openmm.sweep_status
+```
+
+A sample counts as complete when both `rg.txt` and the archived `.dcd` exist.
+The ETA uses the current number of running sweep tasks and the observed
+throughput on Aurum.
+
+For `tau35`, look in `examples/calvados_openmm/tau35/campaign_tau35/`.
+
+| File | Contents |
+| --- | --- |
+| `sobol_points.txt` | One row per sample, with 20 λ columns |
+| `vec_000/tau35.dcd` and `vec_000/rg.txt` | First sample's trajectory and Rg per frame |
+| `manifest.csv` | Mean and standard deviation of Rg for each completed sample |
+| `rg_tau35.pt` | BFF dataset with the design, mean Rg and experimental target, written once all samples finish |
+
+Reruns skip samples with `rg.txt`. Keep the same design and MD settings when
+resuming. Use a fresh campaign location for a different design or protocol.
+
+Check Rg before fitting. Pass one or more campaign directories to compare runs.
+
+```bash
+python -m examples.calvados_openmm.plot --rg examples/calvados_openmm/tau35/campaign_tau35 --out rg.png
+```
+
+Each row shows the running mean and the difference between the second and
+first halves of each available `vec_*/rg.txt`. Orange marks the largest
+absolute change. A flat running mean alone cannot establish convergence.
+
+### 2. Fit the GP and measure error by region
+
+Edit the files in `examples/calvados_openmm/tau35/campaign_tau35/config/`.
+For tau35, set `sampling.n_dims_split` to `2` in `sampling.yaml`. This gives
+four regions. In `fit.yaml`, start with `fit.region_rounds: []` and
+`fit.mode: loso`. Set `fit.loso.first_fold` to `0` and `fit.loso.stop_fold`
+to `4` (exclusive). Keep `fit.loso.dataset` at `null`.
+
+```bash
+python -m examples.calvados_openmm.fit_protein_gp tau35
+```
+
+Each fit holds out one region and predicts its Rg values. The next step
+uses the errors in `loso/metrics.json` to rank the regions.
+
+The original Sobol design fixes the λ ranking and median cutoffs for all
+rounds. Keep `sampling.n_dims_split` unchanged. The plot and
+`split_medians_campaign` in the LOSO report describe those original splits.
+New samples join the corresponding folds, so compare predictions on the same
+held-out rows when measuring improvement. For older multi-round results, set
+`fit.loso.out_name` to a fresh directory such as `loso_fixed` and rerun LOSO
+with `collect: false` before selecting more points.
+
+### 3. Propose follow-up simulations
+
+In `tau35/campaign_tau35/config/sampling.yaml`, set `sampling.mode` to
+`region`. Keep the split settings from step 2. For a first selection, set
+`start_row`, `regions` and `out_dir` to `null`. To request two points per
+region plus one extra in each of the two worst regions, set `base_per_region` to `2` and
+`extra_for_worst` to `2`.
+
+```bash
+python -m examples.calvados_openmm.sample_points tau35
+```
+
+Open `tau35/campaign_tau35_region_01/` under the example directory. Review
+the proposed λ values in `region_points.csv` and the quotas and distances
+in `selection.json`. The sampler uses this report to continue the Sobol
+sequence next time.
+
+### 4. Run MD on the selected points
+
+Keep the original MD and force field settings. In `config/campaign.yaml`,
+set `points_csv` under `campaign` to the file from step 3.
 
 ```yaml
-campaign:
-  protein: CTD2                       # c2_rg.csv id to run (Required)
-  name: null    # (Optional) campaign directory: a path relative to the
-                # example directory (absolute wins);
-                # null = <protein lc>/campaign_<protein lc>
-  points_csv: null   # (Optional) explicit lambda rows CSV; null = the Sobol design
-  compare_to: null   # (Optional) reference campaign dir for per-sample comparison
+  points_csv: tau35/campaign_tau35_region_01/region_points.csv
 ```
 
-`utils.py` loads the file and exposes:
+Run all selected rows from the repository root.
 
-- `setting(*keys)` - one constant, e.g. `setting("md", "dt_ps")`. A missing
-  key stops at the access site with the dotted key and the file
-  (`config/md.yaml: missing constant 'md.equil_steps'`).
-- `campaign_dir(protein)` - the campaign directory from `campaign.name` /
-  `campaign.protein`, resolved identically by every consumer
-  (`run_protein_campaign`, `sample_points`, `fit_protein_gp`); importable
-  from job scripts (imports nothing heavy).
+```bash
+python -m examples.calvados_openmm.run_protein_campaign tau35
+```
 
-Some entries are **baked into committed artifacts and must never change
-retroactively** (see the yaml header): `sobol.seed` (every completed design
-and continuation check) and `forcefield.*` (the pair physics baked into
-`pilot/` tables, `validate/expected_energy.txt`, and every run).
+The new samples start at `vec_000/` inside `tau35/campaign_tau35_region_01/`.
+Wait for `rg_tau35.pt` in that directory. The original design stays in
+`tau35/campaign_tau35/`.
 
-## The scripts
+### 5. Refit and repeat as needed
 
-All scripts are yaml-driven and have **no argparse** (the only exception:
-`plot.py`'s standalone CLI). The single command-line input anywhere is the
-bare sample index of `run_protein_campaign.py`.
+In the **original** `tau35/campaign_tau35/config/fit.yaml`, change these
+two entries under `fit`. Keep the other settings.
 
-| Script | Input (all from config/) | Output |
+```yaml
+  mode: fit
+  region_rounds: [1]
+```
+
+```bash
+python -m examples.calvados_openmm.fit_protein_gp tau35
+```
+
+Both fit modes combine the original design with the listed rounds in memory.
+They match λ columns by name and keep each simulation paired with its Rg.
+The source datasets stay unchanged. Models and metrics live under
+`tau35/campaign_tau35/` in separate directories for each selection.
+
+| `fit.region_rounds` | Fit and LOSO directories | Next batch |
 | --- | --- | --- |
-| `build_pilot.py` | `forcefield.*`, `md.dt_ps` | GROMACS pilot system + `validate/` two-bead table-convention check |
-| `run_pilot_openmm.py` | `proteins.default`, `md.*`, `forcefield.*` | `pilot_openmm/`: pilot trajectory, Rg, two-bead energy check |
-| `sample_points.py` | `sampling.mode` (`design`/`test`/`region`), `campaign.*`, `sobol.*` | `<out_dir>/<mode>_points.csv` + `selection.json` (+ a `config/` copy in test/region modes) |
-| `run_protein_campaign.py` | `campaign.*`, `md.*`, `sobol.n_samples`; bare sample index on the command line | campaign dir: `sobol_points.txt`, `vec_<i>/rg.txt` + `lambda.json`, `manifest.csv`, `rg_<protein>.pt`, a `config/` copy |
-| `fit_protein_gp.py` | `fit.mode` (`fit`/`loso`), `fit.*`, `campaign.*` | `fit<NNNN>[_<mean>]/` GP fits; `loso/` region metrics + `split_dimensions.png` |
-| `learn_protein_posterior.py` | `posterior.*` (model, prior, sampler lengths) | `<model dir>/posterior[_<prior>[_e<exp>]]/`: `chain.pt`, `summary.json`, `marginals.png` |
-| `prepare_priors.py` | upstream `selHPS.csv` (70 hydrophobicity scales) | `generated/priors/`: `priors.json`, `beta_parameters.csv`, `prior_marginals.png` |
-| `plot.py` | fit/campaign outputs | parity and split-dimension figures |
+| `[]` or omitted | `fit8020_linear/`, `loso/` | `campaign_tau35_region_01/` |
+| `[1]` | `rounds_01/fit8020_linear/`, `rounds_01/loso/` | `campaign_tau35_region_02/` |
+| `[1, 2]` | `rounds_01_02/fit8020_linear/`, `rounds_01_02/loso/` | `campaign_tau35_region_03/` |
 
-The pipeline:
+For another round, keep the same list, set `fit.mode: loso` and rerun
+step 2. Repeat steps 3–5 using the new numbered CSV in step 4. Add the
+round number to the list only after MD finishes. Use increasing positive
+integers without duplicates. Switch back to `fit.mode: fit` for the GP
+you want to test.
 
-```
-prepare_priors                       Beta priors from the 70 scales (once)
-sample_points (design)               the Sobol campaign matrix
-run_protein_campaign                 512 lambdas x MD -> rg_<protein>.pt
-fit_protein_gp (fit, then loso)      GP surrogate + LOSO region metrics
-sample_points (test|region)          holdout / active-learning points
-run_protein_campaign (points_csv)    evaluate the new rows
-learn_protein_posterior              posterior over the lambdas
-```
+### 6. Test the refitted GP on fresh Sobol points
 
-## Explicit lambda rows: campaign.points_csv
-
-Setting `campaign.points_csv` to a CSV path (absolute, or relative to the
-example directory) replaces the Sobol design with the file's explicit lambda
-rows - the active-learning flow: `sample_points` (region mode) proposes
-new vectors, and the campaign evaluates exactly those rows.
-
-- The CSV needs a header with `lambda <THREE>` columns in
-  `parameter_names()` order (three-letter sorted, all 20), which is what
-  `sample_points` writes.
-- Bare sample indices on the command line are then **CSV row numbers**,
-  not Sobol indices.
-- The design is validated before any MD: every residue absent from the
-  protein must be pinned at its own optimized lambda, matched up to the
-  CSV's written precision (a `%.6f` file is fine; a genuinely wrong or
-  varying pinned column aborts with a named error).
-- Sobol-mode campaigns must keep varying exactly the residues present in
-  the sequence - the same guard runs on the generated design, so the
-  column-order defect recorded in `ctd2_old/README.md` cannot recur
-  silently.
-
-## Running
-
-From the repository root (`conda activate bff`):
+In the original campaign's `sampling.yaml`, set `sampling.mode` to `test`
+and choose `n_points`. Keep `start_row: null` for both region and test
+sampling. This continues past the highest consumed Sobol row, including
+skipped candidates and rounds omitted from the fit.
+Test points come from the same scrambled Sobol sequence without filtering by
+region. Their MD results stay out of training. The test directory's
+`selection.json` records the seed and row range.
 
 ```bash
-# one-time: the Beta priors from the 70 hydrophobicity scales
-python -m examples.calvados_openmm.prepare_priors
+python -m examples.calvados_openmm.sample_points tau35
+```
 
-# pilot (GROMACS artifacts + OpenMM MD of the default protein)
+With `out_dir: null`, set the driver's `campaign.points_csv` to
+`tau35/campaign_tau35_test/test_points.csv` and run MD again.
+
+```bash
+python -m examples.calvados_openmm.run_protein_campaign tau35
+```
+
+Use `tau35/campaign_tau35_test/rg_tau35.pt` for scoring. Reset
+`campaign.points_csv` to `null` after the test jobs finish.
+
+Score the test set manually. Use the refitted model's parameter names to
+select and order the test λ columns. Compare each prediction with the
+corresponding mean Rg from test MD and report the RMSE in nm. The fit's
+own `test_predictions.csv` covers only its internal holdout.
+
+### 7. Learn the posterior
+
+After checking the independent test error, keep `fit.region_rounds` and
+the fit settings unchanged. With `posterior.model: null`, the sampler uses
+that selection's holdout model. You can also specify the tested `.lgp`
+explicitly. For a Beta prior, first run
+`python -m examples.calvados_openmm.prepare_priors` once.
+
+```bash
+python -m examples.calvados_openmm.learn_protein_posterior tau35
+```
+
+Learning compares the GP's predicted Rg with experimental Rg. Look for
+`chain.pt`, `summary.json` and `marginals.png` under the model directory.
+
+## Choose the settings
+
+Edit [config/campaign.yaml](config/campaign.yaml) **before staging**. It controls
+the protein list, design size, Sobol range and seed, force field, MD protocol
+and Slurm resources. The simulation scripts read this shared file.
+
+For an existing campaign, edit its own `config/` files. For example, change
+`tau35/campaign_tau35/config/fit.yaml` to choose the fit mode for tau35.
+
+| Campaign file | What it controls |
+| --- | --- |
+| `fit.yaml` | Held-out fit (`fit`) or leave-one-region-out validation (`loso`) |
+| `posterior.yaml` | GP model, prior, warmup and posterior sample count |
+| `sampling.yaml` | Point selection, region splits and output directory |
+| `qoi.yaml` | Additional observables. Standalone [QoI scripts](qoi/README.md) use the example's `config/qoi.yaml` |
+
+The four files are copied once. Changing a template leaves existing campaigns
+alone. A missing campaign file or key raises an error. Relative YAML paths
+start at `examples/calvados_openmm/`, even inside a campaign copy.
+
+The analysis commands accept a protein ID, an example-relative campaign path
+such as `tau35/campaign_tau35`, or an absolute campaign path.
+
+Use `sampling.mode: design` to export the initial Sobol rows. Both `test`
+and `region` need the original `sobol_points.txt` and Rg dataset.
+
+For `run_protein_campaign`, the CSV path selects the MD directory.
+Optional indices select zero-based rows within that batch.
+
+| `campaign.points_csv` | MD directory for tau35 |
+| --- | --- |
+| `null`, `design_points.csv` or another CSV name | `tau35/campaign_tau35/` |
+| `tau35/campaign_tau35_region_02/region_points.csv` | `tau35/campaign_tau35_region_02/` |
+| `test_points.csv` | `tau35/campaign_tau35_test/` |
+
+Keep each region CSV in its numbered directory. Older unnumbered
+`region_points.csv` inputs still run in `campaign_tau35_region/` and are
+excluded from numbered fits. Each directory
+has its own config, trajectories, manifest and Rg dataset. Reruns resume
+that batch. Leave `campaign.points_csv` unchanged while its Slurm tasks
+are queued or running. The worker `protein_job.sh` requires `PROTEIN`.
+Keep all 20 `lambda <THREE>` columns in sorted three-letter order. Absent
+residues stay at their optimized λ values.
+
+## Model and pilot
+
+The [M1_24 model](../calvados/) uses one bead per residue with terminal
+charge and mass corrections. Ashbaugh–Hatch and Yukawa energies are shifted
+at 2.4 and 4.0 nm. The default sweep discards 50 ps of equilibration and
+saves 600 frames per sample at a spacing determined by chain length.
+
+```bash
 python -m examples.calvados_openmm.build_pilot
-python -m examples.calvados_openmm.run_pilot_openmm
-
-# sampling: set sampling.mode (and out_dir if wanted) in config/sampling.yaml, then
-python -m examples.calvados_openmm.sample_points
-
-# campaign: set campaign.protein/name in config/campaign.yaml, then either
-python -m examples.calvados_openmm.run_protein_campaign            # all samples
-python -m examples.calvados_openmm.run_protein_campaign 42         # one sample
-
-# fit + learn: set fit.mode / posterior.* in config/fit.yaml and config/posterior.yaml, then
-python -m examples.calvados_openmm.fit_protein_gp
-python -m examples.calvados_openmm.learn_protein_posterior
+python -m examples.calvados_openmm.run_pilot_openmm CTD2
 ```
 
-`run_protein_campaign.py` takes **no options**: the campaign definition lives
-in `config/campaign.yaml`; the only command-line input is the (optional) sample
-index. A sample whose `rg.txt` exists is skipped, so runs are freely
-resumable; rerunning into an existing campaign directory emits a warning.
-
-Each run records its own settings: the campaign directory gets a verbatim
-copy of `config/` on first run (never overwritten on resume), and
-`sample_points` test/region outputs carry one too.
-
-On Slurm (Aurum), one array task per sample with a resubmit-on-failure chain:
-
-```bash
-sbatch --array=1-512%50 examples/calvados_openmm/protein_job.sh
-```
-
-`protein_job.sh` reads the campaign definition from `config/campaign.yaml` and only
-maps `SLURM_ARRAY_TASK_ID` to the sample index. The `job.sh` files inside
-completed campaign directories are historical provenance: they document the
-flag-based invocations used before the yaml driver existed.
-
-## Validation
-
-- `validate/` + `build_pilot.py`: the two-bead H-Y single-point check pins
-  the GROMACS user-table convention (`expected_energy.txt`).
-- `run_pilot_openmm.single_point_check()`: the same pair energy evaluated by
-  OpenMM vs the table math - agreement within 1e-4 kJ/mol.
-- `sample_points` continuation: regenerated Sobol rows must match
-  `sobol_points.txt` exactly before extending a sequence.
-- `check_pinned_columns` (campaign): the design must vary exactly the
-  sequence's residues and pin the absent ones at their own optimized
-  lambdas.
+The first command builds the GROMACS pilot and two-bead validation files.
+The second runs an OpenMM pilot in `pilot_openmm/`. See the
+[validation checks](AGENTS.md#validation) and [historical CTD2 data notes](ctd2_old/README.md).

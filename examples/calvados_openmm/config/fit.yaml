@@ -1,7 +1,8 @@
 # The fit_protein_gp.py driver: mode selection and GP fit knobs.
 
 fit:
-  mode: 'loso'          # (Required) Choose between leave one sobol out (loso) and 'fit'
+  mode: 'fit'           # (Required) 'fit' or leave one region out ('loso')
+  region_rounds: []     # (Optional) Completed rounds to add to the design, e.g. [1, 2]
   mean_spec: 'linear'   # (Required) GP mean to use : constant, linear, NN
   seed: 2026            # (Required) GP fit seed
   test_fraction: 0.2    # (Required) held-out fraction of a campaign fit

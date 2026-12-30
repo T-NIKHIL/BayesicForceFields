@@ -1,0 +1,13 @@
+#!/bin/bash
+#SBATCH --job-name=sweep_{lower}
+#SBATCH --time={walltime}
+#SBATCH --mem={memory}
+#SBATCH --cpus-per-task={cpus}
+#SBATCH --gres=gpu:{gpus}
+#SBATCH --mail-type=FAIL
+#SBATCH --output=examples/calvados_openmm/{lower}/campaign_{lower}/slurm-%A_%a.out
+
+# Submit from the repository root so the relative log path resolves.
+export PROTEIN="{protein}"
+# Use the protein_job.sh file in sweep mode.
+exec bash "$HOME/BayesicForceFields/examples/calvados_openmm/protein_job.sh" sweep

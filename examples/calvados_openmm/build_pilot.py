@@ -1,34 +1,15 @@
-"""Build a GROMACS pilot system: the pilot protein (PROTEIN constant) at
-the optimized lambdas.
+"""Build the M1_24 GROMACS pilot and a two-bead energy check.
 
-Reproduces the upstream M1_24 simulation (simulate.py, pinned commit) with
-GROMACS instead of HOOMD: one bead per residue, Ashbaugh-Hatch attraction
-with arithmetic sigma/lambda mixing, exact per-pair potentials in user
-tables (including the energy shift at the cutoffs), Yukawa/Debye-Huckel
-electrostatics baked into the same tables, and harmonic bonds.
-
-All residue numbers (sigma, charge, mass, lambda) come from the
-checksum-verified upstream residues.csv. Numbers a reviewing eye should
-check are printed to pilot/PARAMETERS.md.
-
-Writes:
-
-- pilot/        the pilot system: {protein}.top, {protein}.gro, index.ndx, run.mdp,
-                tables/table_<T1>-<T2>.xvg for every residue-type pair,
-                and PARAMETERS.md
-- validate/     a two-bead single-point system (H and Y at 0.6 nm) whose
-                expected energy is written to expected_energy.txt
-
-Then run, from the repository root:
+The pilot/ directory contains the system, pair tables and PARAMETERS.md.
+To check the H–Y interaction at 0.6 nm, run from examples/calvados_openmm:
 
     gmx grompp -f validate/run.mdp -p validate/two.top -c validate/two.gro \
         -n validate/index.ndx -o validate/tpr.tpr
     gmx mdrun -deffnm validate/md -s validate/tpr.tpr
-    printf 'Potential\\n0\\n' | gmx energy -f md.edr -xvg no -o validate/epot.xvg
+    printf 'Potential\\n0\\n' | gmx energy -f validate/md.edr \\
+        -xvg no -o validate/epot.xvg
 
-and compare validate/epot.xvg against validate/expected_energy.txt; they
-must agree exactly, which verifies the table convention (column meaning
-and sign). Then grompp/mdrun the pilot the same way with -n pilot/index.ndx.
+Compare validate/epot.xvg with validate/expected_energy.txt.
 """
 
 import io
@@ -45,15 +26,16 @@ HERE = Path(__file__).resolve().parent
 PILOT = HERE / "pilot"
 VALIDATE = HERE / "validate"
 
-# --- upstream simulate.py constants (M1_24), from settings.yaml ----------
-EPS_HI = 4.184 * setting("forcefield", "eps_hi_kcal_mol")  # kJ/mol, lj_eps
-R_AH = setting("forcefield", "ah_cutoff_nm")      # nm, AH cutoff (mode='shift')
-R_YK = setting("forcefield", "yukawa_cutoff_nm")  # nm, Yukawa cutoff (mode='shift')
-BOND_K = setting("forcefield", "bond_k_kj_mol_nm2")  # kJ/mol/nm^2
-BOND_R0 = setting("forcefield", "bond_r0_nm")     # nm
-DT = setting("md", "dt_ps")                       # ps
-TABLE_STEP = setting("forcefield", "table_step_nm")  # nm, user-table grid spacing
-TABLE_MAX = setting("forcefield", "table_max_nm")  # table range: must cover rvdw + 1
+# --- upstream simulate.py constants (M1_24), from config/campaign.yaml ---
+_ff = "campaign", "forcefield"
+EPS_HI = 4.184 * setting(*_ff, "eps_hi_kcal_mol")  # kJ/mol, lj_eps
+R_AH = setting(*_ff, "ah_cutoff_nm")      # nm, AH cutoff (mode='shift')
+R_YK = setting(*_ff, "yukawa_cutoff_nm")  # nm, Yukawa cutoff (mode='shift')
+BOND_K = setting(*_ff, "bond_k_kj_mol_nm2")  # kJ/mol/nm^2
+BOND_R0 = setting(*_ff, "bond_r0_nm")     # nm
+DT = setting("campaign", "md", "dt_ps")   # ps
+TABLE_STEP = setting(*_ff, "table_step_nm")  # nm, user-table grid spacing
+TABLE_MAX = setting(*_ff, "table_max_nm")  # table range: must cover rvdw + 1
 # Hst5 conditions from upstream analyse.py (initProteinsRgs)
 TEMP = 293.0                  # K
 PH = 7.5

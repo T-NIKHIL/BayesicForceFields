@@ -1,43 +1,8 @@
-"""CALVADOS2 pilot in OpenMM: the protein PROTEIN_ID (default "CTD2") at
-the M1_24 optimized lambdas.
+"""Run an OpenMM pilot for one protein with optimized M1_24 lambdas.
 
-Reproduces upstream simulate.py (HOOMD + azplugins ashbaugh) exactly, in
-one readable place:
-
-- one bead per residue, terminal beads X (+1 e, +2 Da) and Z (-1 e, +16 Da)
-- Ashbaugh-Hatch pair energy
-    U = 4*eps*[(sig_ij/r)^12-(sig_ij/r)^6] + eps*(1-lam_ij)
-        for r <= 2^(1/6)*sig_ij
-    U = 4*eps*lam_ij*[(sig_ij/r)^12-(sig_ij/r)^6]
-        for r >  2^(1/6)*sig_ij
-  energy-shifted to zero at 2.4 nm (upstream mode='shift')
-- sig_ij and lam_ij are arithmetic means of the per-residue values
-- Yukawa (Debye-Huckel) electrostatics q_i q_j lB RT exp(-kappa r)/r,
-  energy-shifted to zero at 4.0 nm
-- harmonic bonds k = 8033 kJ/mol/nm^2, r0 = 0.38 nm; only bonded pairs
-  are excluded from nonbonded; no angles or dihedrals
-- Langevin dynamics, dt = 0.01 ps; friction 0.01 ps^-1 (FRICTION_COEFF).
-  Upstream HOOMD sets gamma = MW/100 in mass/time units, i.e. velocity
-  relaxation time tau = m/gamma = 100 ps for every residue; OpenMM's
-  friction is 1/tau = 0.01 ps^-1, mass-independent (ORC 2023)
-
-Residue numbers come from the checksummed upstream residues.csv via
-build_pilot.py, which also keeps the GROMACS-format artifacts
-(pilot/PARAMETERS.md, pilot/tables/) on disk for eyeballing - modern
-GROMACS cannot run per-pair user tables (no group cutoff scheme), so
-OpenMM evaluates the same pair functions directly as algebra.
-
-Outputs, in examples/calvados_openmm/pilot_openmm/:
-
-- {PROTEIN_ID.lower()}.pdb  input coordinates (inspectable)
-- trajectory.dcd     frames every REPORT_INTERVAL steps after 10k equilibration
-- rg.txt             mass-weighted Rg per frame (nm)
-- energy_check.txt   the two-bead H-Y single-point verification against
-                     the same pair math as the GROMACS tables
-
-Run from the repository root:
-
-    python -m examples.calvados_openmm.run_pilot_openmm
+Pass a case-sensitive protein ID, e.g. CTD2. Outputs go to pilot_openmm/.
+The pair expression below uses arithmetic mixing and shifts Ashbaugh–Hatch
+and Yukawa energies to zero at their respective cutoffs.
 """
 
 import io
@@ -52,39 +17,33 @@ import pandas as pd
 
 from examples.calvados.fetch_data import RAW, verified_bytes
 from examples.calvados_openmm.build_pilot import pair_table
-from examples.calvados_openmm.utils import setting
+from examples.calvados_openmm.utils import md_protocol, setting
 
-PROTEIN_ID = setting("proteins", "default")
-PROTEIN_ALIASES = setting("proteins", "aliases")
+PROTEIN_ALIASES = setting("campaign", "aliases")
+
+# The pilot protein, set by main() from the positional argument
+# (module-level default args need the name at def time).
+PROTEIN_ID = None
 
 HERE = Path(__file__).resolve().parent
 OUT = HERE / "pilot_openmm"
 LAMBDA_COLUMN = "lambdas"     # 'lambdas' = optimized; 'lambdas_0' = M1 start
-SEED = setting("md", "seed")
+SEED = setting("campaign", "md", "seed")
 RUN_SINGLE_POINT_CHECK = False
 
 # Simulation parameters
-EPS_HI = 4.184 * setting("forcefield", "eps_hi_kcal_mol")  # kJ/mol, lj_eps
-R_AH = setting("forcefield", "ah_cutoff_nm")      # nm, AH cutoff (mode='shift')
-R_YK = setting("forcefield", "yukawa_cutoff_nm")  # nm, Yukawa cutoff (mode='shift')
-BOND_K = setting("forcefield", "bond_k_kj_mol_nm2")  # kJ/mol/nm^2
-BOND_R0 = setting("forcefield", "bond_r0_nm")     # nm
-FRICTION_COEFF = setting("md", "friction_ps")     # ps^-1
-DT = setting("md", "dt_ps")                       # ps; equilibration at DT/2
-TABLE_STEP = setting("forcefield", "table_step_nm")  # nm, user-table grid spacing
-TABLE_MAX = setting("forcefield", "table_max_nm")  # table range: must cover rvdw + 1
-# Conditions (temp, ionic, pH) are per-protein: read from the protein's
-# c2_rg.csv row via protein_conditions(); Hst5's row matches the upstream
-# analyse.py values (293 K, 0.15 M, pH 7.5).
-# Protocol as in run_pilot_a1: 50 ns equilibration at dt 0.005 (discarded),
-# then 500 ns production at dt 0.01, frames every 10 ps.
-# Equilibration 50 ns = 50_000 ps / 0.005 ps = 10_000_000 steps.
-# Production 500 ns = 500_000 ps / 0.01 ps = 50_000_000 steps.
-EQUIL_STEPS = setting("md", "equil_steps")      # 50 ns at dt 0.005
-PROD_STEPS = setting("md", "prod_steps")        # 500 ns at dt 0.01
-REPORT_INTERVAL = setting("md", "report_interval")
-CHECKPOINT_INTERVAL = setting("md", "checkpoint_interval")
-PROGRESS_INTERVAL = setting("md", "progress_interval")
+_ff = "campaign", "forcefield"
+EPS_HI = 4.184 * setting(*_ff, "eps_hi_kcal_mol")  # kJ/mol, lj_eps
+R_AH = setting(*_ff, "ah_cutoff_nm")      # nm, AH cutoff (mode='shift')
+R_YK = setting(*_ff, "yukawa_cutoff_nm")  # nm, Yukawa cutoff (mode='shift')
+BOND_K = setting(*_ff, "bond_k_kj_mol_nm2")  # kJ/mol/nm^2
+BOND_R0 = setting(*_ff, "bond_r0_nm")     # nm
+FRICTION_COEFF = setting("campaign", "md", "friction_ps")  # ps^-1
+DT = setting("campaign", "md", "dt_ps")   # ps; equilibration at DT/2
+TABLE_STEP = setting(*_ff, "table_step_nm")  # nm, user-table grid spacing
+TABLE_MAX = setting(*_ff, "table_max_nm")  # table range: must cover rvdw + 1
+CHECKPOINT_INTERVAL = setting("campaign", "md", "checkpoint_interval")
+PROGRESS_INTERVAL = setting("campaign", "md", "progress_interval")
 
 # The whole pair physics, evaluated by OpenMM per pair. OpenMM takes one
 # flat expression, so the algebra is assembled from named pieces: sigma_ij
@@ -109,17 +68,9 @@ PAIR_ENERGY = (
     f" + step(rc_yk - r)*({_YK} - {_YK_SHIFT})"
 )
 
+
 def protein_record(protein_id=None):
-    """(fasta, exp_rg, exp_err, calvados2_rg, temp, ionic, ph) matching
-    upstream_record() in run_pilot_a1.py, but for any protein.
-
-    c2_rg.csv supplies the sequence, experimental target/error and
-    conditions.
-
-    calvados2_rg is CALVADOS2's reported mean Rg from the
-    cycle-11 snapshot (the near-optimized parameters), the same reference
-    run_pilot_a1 compares against;
-    """
+    """Return sequence, measured Rg and error, cycle-11 Rg, temperature, salt and pH."""
     if protein_id is None:
         protein_id = PROTEIN_ID  # module global, read at call time
     table = pd.read_csv(HERE.parent / "calvados" / "c2_rg.csv")
@@ -153,9 +104,17 @@ def protein_record(protein_id=None):
         float(row["pH"]),
     )
 
+
 def protein_conditions(record):
     """(temp, ionic, ph) from the protein's c2_rg.csv row."""
     return record[-3], record[-2], record[-1]
+
+
+def residue_codes():
+    """Map one-letter codes to PDB residue names."""
+    data = verified_bytes(RAW / "residues.csv")
+    return pd.read_csv(io.BytesIO(data), index_col="one")["three"].to_dict()
+
 
 def residues_table(lambda_column="lambdas", ph=None):
     """The 20 AA residues; ``lambda_column`` selects the
@@ -226,15 +185,7 @@ def extended_residues(residues, terminal):
     return table
 
 def particle_records(lambdas=LAMBDA_COLUMN, protein_id=PROTEIN_ID, ph=None):
-    """One record per bead: (type, sigma, lambda, charge, mass).
-
-    The HIS charge is evaluated at the simulated protein's own pH (its
-    c2_rg.csv value, exactly as upstream genParams sets
-    r.loc['H', 'q'] = 1/(1 + 10**(pH - 6))); ``ph`` overrides it.
-    Before the design sweep this silently used the pH of the
-    module-default protein (CTD2, 7.5), correct only when protein_id
-    was CTD2 itself.
-    """
+    """Build bead records with HIS charge set by the simulated protein's pH."""
     if ph is None:
         ph = protein_conditions(protein_record(protein_id))[2]
     residues = residues_table(lambdas, ph)
@@ -301,9 +252,8 @@ def simulation_box(records):
     return system, box
 
 
-def hst5_system(records):
-    """Backward-compat alias: the Hst5-era name of simulation_box()."""
-    return simulation_box(records)
+# Historical name used by older pilot scripts.
+hst5_system = simulation_box
 
 
 def input_positions(records):
@@ -372,8 +322,7 @@ def single_point_check(energy_text):
 
 def build_topology(records, sequence):
     """An OpenMM topology matching the beads, for trajectory reporting."""
-    residues = residues_table(LAMBDA_COLUMN)
-    three_of = residues["three"].to_dict()
+    three_of = residue_codes()
     topology = app.Topology()
     chain = topology.addChain("A")
     for i, record in enumerate(records):
@@ -390,14 +339,8 @@ def build_topology(records, sequence):
 
 
 def write_pdb(path, records, positions, box, protein_id=PROTEIN_ID):
-    """A minimal inspectable PDB of the input coordinates.
-
-    ``protein_id`` labels the REMARK line; callers simulating another
-    protein pass their own id (the design sweep), so the per-sample
-    PDBs record what they contain.
-    """
-    residues = residues_table(LAMBDA_COLUMN)
-    three_of = residues["three"].to_dict()
+    """Write the input coordinates with the original residue names."""
+    three_of = residue_codes()
     lines = [f"REMARK   CALVADOS2 pilot input: {protein_id} beads on a line"]
     for i, (record, position) in enumerate(zip(records, positions), start=1):
         one = record["type"]
@@ -438,9 +381,24 @@ def radius_of_gyration(pdb, dcd, masses, box):
     return np.array(values)
 
 
-def main():
-    OUT.mkdir(parents=True, exist_ok=True)
+def main(argv=None):
+    """Run the pilot for the requested protein ID."""
+    import argparse
+
+    global PROTEIN_ID
+    parser = argparse.ArgumentParser(
+        prog="run_pilot_openmm",
+        description="OpenMM CALVADOS2 pilot simulation of one protein.",
+    )
+    parser.add_argument("protein", help="c2_rg.csv id to simulate")
+    args = parser.parse_args(argv)
+    PROTEIN_ID = args.protein
+    global EQUIL_STEPS, PROD_STEPS, REPORT_INTERVAL
+    EQUIL_STEPS = setting("campaign", "md", "equil_steps")
     record = protein_record()
+    PROD_STEPS, REPORT_INTERVAL = md_protocol(len(record[0]))
+
+    OUT.mkdir(parents=True, exist_ok=True)
     temp, ionic, _ = protein_conditions(record)
     records, sequence = particle_records()
 
@@ -453,14 +411,9 @@ def main():
     system, box = simulation_box(records)
     add_pair_force(system, records, kappa, lB, RT)
     positions = input_positions(records)
-    write_pdb(OUT / f"{PROTEIN_ID.lower()}.pdb", records, positions, box)
+    write_pdb(OUT / f"{PROTEIN_ID.lower()}.pdb", records, positions, box, PROTEIN_ID)
 
-    # Run at half the step size for equilibration
-    # The friction coefficient (gamma) is independent of mass.
-    # tau = MW/gamma (or) gamma = MW/tau
-    # Tau is the velocity relaxation time which is set to 100 ps for each bead.
-    # gamma_HOOMD  = MW/tau (See simulate.py)
-    # gamma_openMM = gamma_HOOMD/MW = 1/tau
+    # Equilibrate at half the timestep. OpenMM friction is 1/tau for every bead.
     integrator = mm.LangevinMiddleIntegrator(
         temp * unit.kelvin, FRICTION_COEFF, DT * 0.5
     )
@@ -482,12 +435,7 @@ def main():
         mm.Platform.getPlatformByName(platform_name),
     )
 
-    # Checkpoint/resume: the context (positions, velocities, RNG state and
-    # currentStep) is restored from checkpoint.chk when present, so an
-    # interrupted run continues instead of restarting from scratch. The
-    # checkpoint records absolute context steps; every PROD_STEPS change
-    # (e.g. between smoke tests) therefore needs a fresh checkpoint or a
-    # matching EQUIL_STEPS to stay consistent.
+    # Checkpoints store absolute steps, including equilibration.
     checkpoint = OUT / "checkpoint.chk"
     resumed = checkpoint.is_file()
     if resumed:
@@ -521,11 +469,7 @@ def main():
     )
     print(f"production: {remaining}/{PROD_STEPS} steps left at dt {DT} ps", flush=True)
     step = max(simulation.currentStep - EQUIL_STEPS, 0)  # production-relative
-    # The checkpoint on disk is at most CHECKPOINT_INTERVAL behind the true
-    # end (the reporter fires on its own tick, not at completion), so a
-    # resumed tail loop would replay steps whose DCD frames were already
-    # recorded. A final_state.xml from the previous run marks real
-    # completion; in that case skip the loop entirely.
+    # A final state prevents replaying frames after the last checkpoint.
     if resumed and (OUT / "final_state.xml").is_file():
         print("final_state.xml present: trajectory already complete", flush=True)
         remaining = 0

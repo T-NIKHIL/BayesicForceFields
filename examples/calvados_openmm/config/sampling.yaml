@@ -2,14 +2,14 @@
 
 sampling:
   mode: 'design'            # (Required) 'design' generates the campaign matrix;
-  n_dims_split: 3           # (Required) region geometry; changing it invalidates existing loso/ artifacts
+  n_dims_split: 3           # (Required) Along which of the 20 dimensions should the regions be split.
   n_points: 20              # (Required) default size of the test and region modes
-  base_per_region: 2        # (Required) region mode: quota per region
+  base_per_region: 2        # (Required) region mode: quota per region. 8 regions, Each gets 2 points (that totals to 16). Remaining 4 points added to the worse performing folds.
   extra_for_worst: 4        # (Required) region mode: extras for the worst folds. In this case, the 4 worst folds get an extra point
   candidate_batch: 512      # (Required) region mode: Sobol rows drawn per candidate batch
                             # 'test' continues the campaign sequence with holdout points;
                             # 'region' adds fresh points inside the poorly-fit LOSO regions.
   start_row: null           # (Required) test/region modes: first sequence row to use
-                            # (default: the campaign's row count; pass more when earlier runs consumed rows)
-  out_dir: 'ctd2/design'    # (Optional) output directory (default: <campaign>_<mode>)
+                            # null continues past the design and previous selections
+  out_dir: null             # (Optional) keep null for numbered region rounds and test MD
   regions: null             # (Required) region mode : comma-separated region ids overriding the RMSE-weighted allocation, e.g. '7,0,4,3'

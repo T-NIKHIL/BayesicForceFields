@@ -1,14 +1,134 @@
-# The campaign run_protein_campaign.py executes: the driver section.
-# One campaign at a time - change these between submissions. Paths are
-# absolute or relative to the example directory.
+# stage_design_sweep.py prepares the designs. run_protein_campaign.py runs MD.
+# The four downstream knob files (fit, posterior, qoi, sampling) are
+# separate and are the only files copy_config() stages into campaign
+# directories.
+#
+# Staging creates one campaign per listed protein. Pass the protein ID
+# to run_protein_campaign.py and the campaign path or ID to analysis scripts.
+#
+# The nested sobol:/forcefield:/md: sections live here and nowhere
+# else - consumers read them dotted through campaign: (e.g.
+# setting("campaign", "md", "dt_ps")); there are no separate sobol/md/
+# forcefield yaml files.
 
 campaign:
-  protein: CTD2         # (Required) c2_rg.csv id to run (the pilot uses proteins.default)
-  name: 'ctd2/campaign_ctd2'               # (Optional) campaign directory: a path relative to the
-                        # example directory (absolute wins); null = <protein lc>/campaign_<protein lc>
-  points_csv: 'ctd2/design/design_points.csv'   # (Optional) explicit lambda rows CSV
-                        # (the reviewed 64-point design; written by sample_points
-                        # in design mode). null = the Sobol design. Any path:
-                        # absolute, or relative to the example directory.
-  compare_to: null      # (Optional) reference campaign dir for per-sample comparison;
+  aliases:              # (Optional) c2_rg.csv id -> M1_24 snapshot id map
+    aSyn: aSyn140
+
+  proteins:             # (Required) the proteins to stage and run; every
+                        # id must exist in examples/calvados/c2_rg.csv.
+                        # Empty list is an error.
+    - tau35
+    - CAHSD
+    - GHRICD
+    - p532070
+    - Ash1
+    - ColNT
+    - hNL3cyt
+    - SH4UD
+    - Sic1
+    - FhuA
+    - K10
+    - K27
+    - K25
+    - K32
+    - K23
+    - K44
+    - A1
+    - M12FP12Y
+    - P7FM7Y
+    - M9FP6Y
+    - M8FP4Y
+    - M9FP3Y
+    - M10R
+    - M6R
+    - P2R
+    - P7R
+    - M3RP3K
+    - M6RP6K
+    - M10RP10K
+    - M4D
+    - P4D
+    - P8D
+    - P12D
+    - P12E
+    - P7KP12D
+    - P7KP12Db
+    - M12FP12YM10R
+    - M10FP7RP12D
+    - Hst5
+    - Hst52
+    - aSyn
+    - ACTR
+    - RNaseA
+    - p15PAF
+    - CoRNID
+    - PNt
+    - PNtS1
+    - PNtS4
+    - PNtS5
+    - PNtS6
+  n_samples: 32         # (Required) Sobol points per protein: design rows
+                        # 0..n_samples-1 of the seed-2026 sequence (2^5,
+                        # so the scrambled Sobol balance warning never
+                        # fires); the design size everywhere (design mode
+                        # included)
+  max_in_flight: 6      # (Required) submit_sweep.sh keeps at most this many
+                        # protein arrays in the queue; each array
+                        # throttles itself to 20 concurrent tasks, so 6
+                        # arrays mean at most 120 running jobs
+  time_tier_limits:     # (Required) protein length N -> per-task wall-time
+                        # tier (first N < limit wins); the NO_RESUBMIT
+                        # resume chain backstops overruns
+    - [100, '00:30:00']   # N < 100: 1.8M production steps
+    - [200, '01:00:00']   # N < 200: up to 7.2M steps
+    - [300, '01:30:00']   # N < 300: up to 13.8M steps
+    - [1000000, '02:00:00']  # N >= 300: up to 22.2M steps (N=351)
+  slurm:                # (Required) per-task resources, mirror of the
+                        # single-campaign protein_job.sh
+    memory: 8G          # (Required) per-task memory
+    cpus: 2             # (Required) OPENMM_CPU_THREADS
+    gpus: 1             # (Required) one GPU per simulation
+
+  # --- single campaign: explicit lambda rows / comparison --------------
+  points_csv: null      # (Optional) null reads the staged sobol_points.txt.
+                        # Example: tau35/campaign_tau35_region_01/region_points.csv
+                        # Keep each round's CSV in its numbered directory.
+                        # Absolute path or relative to the example directory.
+  compare_to: null      # (Optional) run_protein_campaign: reference
+                        # campaign dir for per-sample comparison;
                         # null = none
+
+  # --- Physics and Protocol  ------
+  sobol:
+    seed: 2026          # (Required) scrambled Sobol seed; do not change retroactively
+    low: 0.001          # (Required) sampled lambda range
+    high: 0.999         # (Required) sampled lambda range
+
+  forcefield:
+    eps_hi_kcal_mol: 0.2      # (Required) lj_eps; EPS_HI = 4.184 * this in kJ/mol
+    ah_cutoff_nm: 2.4         # (Required) Ashbaugh-Hatch cutoff, energy-shifted (mode='shift')
+    yukawa_cutoff_nm: 4.0     # (Required) Yukawa cutoff, energy-shifted
+    bond_k_kj_mol_nm2: 8033.0 # (Required) harmonic bond force constant
+    bond_r0_nm: 0.38          # (Required) harmonic bond rest length
+    table_step_nm: 0.002      # (Required) GROMACS user-table grid spacing
+    table_max_nm: 5.0         # (Required) table range: must cover rvdw + 1
+
+  md:
+    seed: 2026                # (Required) integrator/velocity seed = md.seed + sample index
+    friction_ps: 0.01         # (Required) corrected Langevin friction (calibrated by plot_friction_rg.py)
+    dt_ps: 0.01               # (Required) production step (LangevinMiddle); equilibration at dt/2
+    equil_steps: 10000        # (Required) the one equilibration: upstream 50 ps at dt 0.005
+                              # (pinned simulate.py), discarded
+    checkpoint_interval: 500000   # (Required) steps between context checkpoints (sweep included)
+    progress_interval: 50000      # (Required) steps between progress prints (sweep included)
+    # The production protocol - exactly ONE of these two specs (utils.md_protocol
+    # errors when both or neither are defined):
+    n_save_small: 3000        # (Required with the scaled spec) upstream N_save for N < 100
+    n_save_coeff: 3.0e-4      # (Required with the scaled spec) N_save =
+                              # ceil(n_save_coeff*N^2)*1000 for N >= 100
+    frames_per_sample: 600    # (Required with the scaled spec) production steps =
+                              # 600*N_save at dt_ps; frames every N_save steps
+                              # (exactly 600 frames, 30-370 ps by length)
+    # prod_steps: 50000000   # (alternative spec) explicit production length;
+    # report_interval: 1000  # (alternative spec) frames every report_interval steps

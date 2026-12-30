@@ -86,7 +86,9 @@ def test_gromacs_launch_requests_one_rank_with_openmp(monkeypatch, protocol):
         "exists",
         lambda p: p.name in {"initial_aa.pdb", "setup.done", "em.tpr"},
     )
-    monkeypatch.setattr(run_ctd2_aa.Path, "open", mock_open())
+    # The runner reads the YAML on demand, before opening its log.
+    config_text = json.dumps({"qoi": {"atomistic": config}})
+    monkeypatch.setattr(run_ctd2_aa.Path, "open", mock_open(read_data=config_text))
     calls = []
 
     class ObservedLaunch(Exception):

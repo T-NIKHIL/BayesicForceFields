@@ -1,40 +1,8 @@
-"""Posterior learning for the CTD2 Rg surrogate with NUTS.
+"""Infer residue stickiness and Rg noise from one fitted GP using Pyro NUTS.
 
-Samples the posterior of the 12 active CTD2 lambdas (plus a learned log
-noise) against the experimental Rg, with the fitted GP as the forward
-model inside a Gaussian likelihood. The sampler is pyro's NUTS
-(gradient-based Hamiltonian Monte Carlo);
-
-The GP prediction is rebuilt from the saved committee's tensors with
-autograd enabled - ``LGPCommittee.predict`` runs under ``torch.no_grad``,
-which NUTS cannot differentiate through - using the same kernel and
-alpha form (``bff.bayes.kernels.gaussian_kernel``), and the likelihood
-follows ``bff.bayes.likelihoods``: one effective observation with
-variance ``sigma**2 + tolerance**2``.
-
-Priors come from ``examples/calvados_openmm/prepare_priors.py`` and this
-example's ``generated/priors/priors.json``: normal in the middle of the
-sampled range (``posterior.prior: uniform`` switches to uniform) for
-each lambda, and Normal(-2, 2) on the log noise. ``prior: beta``
-loads the independent per-residue Beta priors prepared by that script
-(method-of-moments fits of the 70 hydrophobicity scales in
-``selHPS.csv``), taking the columns of the 12 active CTD2 residues; pyro
-transforms the constrained support to unconstrained space for NUTS
-internally.
-
-``prior_exponent`` tempers the lambda prior (the calvados paper's
-PRIOR_EXPONENT, 0.05): the target uses ``prior**e``. The tempered beta
-is exactly Beta(e (a - 1) + 1, e (b - 1) + 1); the tempered normal is
-Normal(center, scale / sqrt(e)); the uniform prior is unchanged. The
-likelihood is never tempered.
-
-Outputs in ``<model dir>/posterior`` (or ``posterior_<prior>`` when a
-non-default prior is chosen): chain.pt (samples, prior, diagnostics,
-metadata), summary.json (per-lambda mean/std, n_eff, R-hat), and
-marginals.png (posterior histograms with the prior overlaid).
-
-settings.yaml is the driver: the posterior: section selects the model,
-prior, and sampler lengths; there are no command-line options.
+Pass a campaign directory or protein ID. Its config/posterior.yaml selects
+the model, prior and sampler settings. The prior exponent tempers only the
+lambda prior. Results are saved beside the GP in model parameter order.
 """
 
 import json
@@ -50,56 +18,40 @@ import pyro.distributions as dist  # noqa: E402
 import torch  # noqa: E402
 from pyro.infer import MCMC, NUTS  # noqa: E402
 
-# Importing the fit module registers LinearMean, which the saved linear
-# models reference in their pickled mean.
-import examples.calvados_openmm.fit_protein_gp  # noqa: E402, F401
 from bff.bayes.gaussian_process import LGPCommittee  # noqa: E402
 from bff.bayes.kernels import gaussian_kernel  # noqa: E402
+from examples.calvados_openmm.fit_protein_gp import holdout_model_path
 from examples.calvados_openmm.prepare_priors import beta_prior_columns, tempered_beta
 from examples.calvados_openmm.sample_points import active_columns, parameter_names
-from examples.calvados_openmm.utils import campaign_dir, setting  # noqa: E402
-
-HERE = Path(__file__).resolve()
-
-LAMBDA_LOW = setting("posterior", "lambda_low")
-LAMBDA_HIGH = setting("posterior", "lambda_high")
-PYRO_SEED = setting("posterior", "seed")
-BETA_PRIOR_NAME = setting("posterior", "beta_prior_name")
+from examples.calvados_openmm.utils import (
+    EXAMPLE_DIR,
+    analysis_dir,
+    campaign_dir,
+    campaign_protein_from_dir,
+    region_rounds,
+    set_campaign,
+    setting,
+)
 
 
 def posterior_model():
-    """The committee .lgp to learn against, from the posterior: section.
-
-    posterior.model wins (absolute or relative to the example dir);
-    null picks the fit directory of the campaign: <campaign>/
-    fit<NNNN[_mean]>/rg_<protein lc>_<nd>d.lgp - the tag run_holdout_fit
-    writes for the current fit.test_fraction and fit.mean_spec, with
-    <nd> the number of active residues of the protein.
-    """
+    """Use the specified model or the campaign's default holdout fit."""
     explicit = setting("posterior", "model")
     if explicit is not None:
-        path = Path(explicit)
-        return path if path.is_absolute() else HERE.parent / path
+        return EXAMPLE_DIR / explicit
     campaign = campaign_dir()
-    mean_spec = setting("fit", "mean_spec")
-    tag = f"{round((1 - setting('fit', 'test_fraction')) * 100):02d}"
-    tag += f"{round(setting('fit', 'test_fraction') * 100):02d}"
-    if mean_spec != "data":
-        tag += f"_{mean_spec}"
-    protein = setting("campaign", "protein")
-    n_active = len(active_columns(parameter_names(), protein))
-    return (
-        campaign / f"fit{tag}" / f"rg_{protein.lower()}_{n_active}d.lgp"
+    protein = campaign_protein_from_dir(campaign)
+    return holdout_model_path(
+        analysis_dir(campaign, region_rounds()),
+        protein,
+        len(active_columns(parameter_names(), protein)),
+        setting("fit", "test_fraction"),
+        setting("fit", "mean_spec"),
     )
 
 
 def differentiable_predict(model, X):
-    """Committee-averaged GP prediction with autograd enabled.
-
-    Same algebra as ``LocalGaussianProcess.predict``: prior mean plus
-    the kernel-weighted alpha, but outside ``torch.no_grad`` so NUTS
-    gets d(predict)/d(X).
-    """
+    """Keep GP gradients enabled so NUTS can differentiate through λ."""
     predictions = []
     for member in model.members:
         mean = (
@@ -114,28 +66,14 @@ def differentiable_predict(model, X):
     return torch.stack(predictions).mean(dim=0)
 
 
-def build_model(model, prior_kind, lambda_names=None, exponent=1.0):
-    """The pyro model: priors, GP prediction, Gaussian Rg likelihood."""
+def build_model(model, lambda_prior):
+    """Combine the λ prior and Gaussian Rg likelihood for NUTS."""
     y_ref = torch.tensor(model.y_ref, dtype=torch.float64)
     tolerance = float(model.tolerance)
     n_eff = float(model.n_eff)
-    low = torch.full((model.n_inputs,), LAMBDA_LOW)
-    high = torch.full((model.n_inputs,), LAMBDA_HIGH)
-    alpha = beta = None
-    if prior_kind == "beta":
-        alpha, beta = beta_prior_columns(lambda_names, BETA_PRIOR_NAME)
-        if exponent != 1.0:
-            alpha, beta = tempered_beta(alpha, beta, exponent)
 
     def model_fn():
-        if prior_kind == "uniform":
-            theta = pyro.sample("theta", dist.Uniform(low, high).to_event(1))
-        elif prior_kind == "beta":
-            theta = pyro.sample("theta", dist.Beta(alpha, beta).to_event(1))
-        else:
-            center = 0.5 * (low + high)
-            spread = 0.2 * (high - low) / exponent**0.5
-            theta = pyro.sample("theta", dist.Normal(center, spread).to_event(1))
+        theta = pyro.sample("theta", lambda_prior.to_event(1))
         log_noise = pyro.sample("log_noise_rg", dist.Normal(-2.0, 2.0))
         sigma = log_noise.exp()
         predicted = differentiable_predict(model, theta.unsqueeze(0))
@@ -150,38 +88,28 @@ def build_model(model, prior_kind, lambda_names=None, exponent=1.0):
     return model_fn
 
 
-def marginal_plot(samples, prior_kind, prior, out_file):
-    """Posterior histogram per lambda and the learned log noise."""
-    names = [f"lambda {name}" for name in sorted_names()]
-    figure, axes = plt.subplots(3, 5, figsize=(16, 8))
+def marginal_plot(samples, names, lambda_prior, low, high, out_file):
+    """Plot each posterior against the prior used by NUTS."""
+    rows = (len(names) + 5) // 5  # Include the log noise panel.
+    figure, axes = plt.subplots(rows, 5, figsize=(16, 2.8 * rows))
     axes = axes.ravel()
-    grid = np.linspace(LAMBDA_LOW, LAMBDA_HIGH, 500)
-    for axis, name, column in zip(axes, names, range(samples["theta"].shape[1])):
+    grid = torch.linspace(low, high, 500, dtype=torch.float64)
+    if not isinstance(lambda_prior, dist.Uniform):
+        density = lambda_prior.log_prob(grid[:, None]).exp().numpy()
+        label = "Beta prior" if isinstance(lambda_prior, dist.Beta) else "prior"
+    for column, name in enumerate(names):
+        axis = axes[column]
         axis.hist(
             samples["theta"][:, column], bins=40, density=True,
             color="tab:blue", alpha=0.75,
         )
-        if prior_kind == "normal":
-            center = 0.5 * (LAMBDA_LOW + LAMBDA_HIGH)
-            spread = 0.2 * (LAMBDA_HIGH - LAMBDA_LOW)
-            density = np.exp(-0.5 * ((grid - center) / spread) ** 2) / (
-                spread * np.sqrt(2 * np.pi)
-            )
-            axis.plot(grid, density, "k--", linewidth=1, label="prior")
-            axis.legend(fontsize=6)
-        elif prior_kind == "beta":
-            from scipy.stats import beta as beta_distribution
-
-            axis.plot(
-                grid, beta_distribution.pdf(
-                    grid, prior.alpha[column], prior.beta[column]
-                ),
-                "k--", linewidth=1, label="Beta prior",
-            )
+        if not isinstance(lambda_prior, dist.Uniform):
+            axis.plot(grid, density[:, column], "k--", linewidth=1, label=label)
             axis.legend(fontsize=6)
         axis.set_title(name, fontsize=9)
     axis = axes[len(names)]
     axis.hist(samples["log_noise_rg"], bins=40, density=True, color="tab:red")
+    grid = np.linspace(-10, 6, 500)
     density = np.exp(-0.5 * ((grid + 2.0) / 2.0) ** 2) / (2.0 * np.sqrt(2 * np.pi))
     axis.plot(grid, density, "k--", linewidth=1, label="prior")
     axis.set_title("log noise Rg", fontsize=9)
@@ -193,39 +121,49 @@ def marginal_plot(samples, prior_kind, prior, out_file):
     plt.close(figure)
 
 
-def sorted_names():
-    """The active lambda names (three-letter sorted), from the fit."""
-    from bff.qoi.dataset import QoIDataset  # noqa: E402
-    from examples.calvados_openmm.sample_points import active_columns  # noqa: E402
+def main(argv=None):
+    """Learn the posterior for a campaign path or protein ID."""
+    import argparse
 
-    dataset = QoIDataset.load(str(campaign_dir() / "rg_ctd2.pt"))
-    return [
-        dataset.parameter_names[i].split()[1]
-        for i in active_columns(dataset.parameter_names)
-    ]
-
-
-def main():
+    parser = argparse.ArgumentParser(
+        prog="learn_protein_posterior",
+        description="NUTS posterior over the lambdas of one campaign's GP.",
+    )
+    parser.add_argument(
+        "campaign",
+        help="campaign directory (tau35/campaign_tau35, an absolute path, "
+        "or the bare protein id)",
+    )
+    args = parser.parse_args(argv)
+    set_campaign(args.campaign)
     model_path = posterior_model()
     prior = setting("posterior", "prior")
     prior_exponent = setting("posterior", "prior_exponent")
     num_warmup = setting("posterior", "num_warmup")
     num_samples = setting("posterior", "num_samples")
-    seed = PYRO_SEED
+    seed = setting("posterior", "seed")
     torch.set_default_dtype(torch.float64)
     torch.manual_seed(seed)
     pyro.set_rng_seed(seed)
 
     model = LGPCommittee.load(str(model_path))
     lambda_names = list(model.parameter_names)
-    prior_object = None
+    low = setting("posterior", "lambda_low")
+    high = setting("posterior", "lambda_high")
     if prior == "beta":
-        alpha, beta = beta_prior_columns(lambda_names)
+        alpha, beta = beta_prior_columns(
+            lambda_names, setting("posterior", "beta_prior_name")
+        )
         if prior_exponent != 1.0:
             alpha, beta = tempered_beta(alpha, beta, prior_exponent)
-        from types import SimpleNamespace
+        lambda_prior = dist.Beta(alpha, beta)
+    elif prior == "uniform":
+        lambda_prior = dist.Uniform(low, high).expand([len(lambda_names)])
+    else:
+        center = 0.5 * (low + high)
+        spread = 0.2 * (high - low) / prior_exponent**0.5
+        lambda_prior = dist.Normal(center, spread).expand([len(lambda_names)])
 
-        prior_object = SimpleNamespace(alpha=alpha.numpy(), beta=beta.numpy())
     print(
         f"surrogate: {model_path.name} | members {model.n_members} | "
         f"train points {len(model.members[0].X_train)} | "
@@ -233,15 +171,15 @@ def main():
         f"prior {prior} exponent {prior_exponent}",
         flush=True,
     )
-    if prior_object is not None:
+    if prior == "beta":
         preview = ", ".join(
             f"{name.split()[1]}~B({a:.2f},{b:.2f})"
-            for name, a, b in zip(lambda_names, prior_object.alpha, prior_object.beta)
+            for name, a, b in zip(lambda_names, alpha, beta)
         )
         print(f"beta prior columns: {preview}", flush=True)
 
     kernel = NUTS(
-        build_model(model, prior, lambda_names, prior_exponent),
+        build_model(model, lambda_prior),
         target_accept_prob=0.8,
         max_tree_depth=10,
     )
@@ -268,30 +206,24 @@ def main():
         "num_warmup": num_warmup,
         "num_samples": num_samples,
         "seed": seed,
-        "lambda_names": [f"lambda {name}" for name in sorted_names()],
+        "lambda_names": lambda_names,
         "posterior_mean": {
             name: float(value)
-            for name, value in zip(
-                [f"lambda {n}" for n in sorted_names()],
-                samples["theta"].mean(axis=0),
-            )
+            for name, value in zip(lambda_names, samples["theta"].mean(axis=0))
         },
         "posterior_std": {
             name: float(value)
-            for name, value in zip(
-                [f"lambda {n}" for n in sorted_names()],
-                samples["theta"].std(axis=0),
-            )
+            for name, value in zip(lambda_names, samples["theta"].std(axis=0))
         },
         "log_noise_rg_mean": float(samples["log_noise_rg"].mean()),
         "log_noise_rg_std": float(samples["log_noise_rg"].std()),
         "ess_bulk_min": float(np.min(n_eff)),
         "rhat_max": float(np.max(r_hat)),
     }
-    if prior_object is not None:
+    if prior == "beta":
         summary["beta_prior"] = {
             name: {"alpha": float(a), "beta": float(b)}
-            for name, a, b in zip(lambda_names, prior_object.alpha, prior_object.beta)
+            for name, a, b in zip(lambda_names, alpha, beta)
         }
 
     out_dir = model_path.parent / (
@@ -317,7 +249,9 @@ def main():
         out_dir / "chain.pt",
     )
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    marginal_plot(samples, prior, prior_object, out_dir / "marginals.png")
+    marginal_plot(
+        samples, lambda_names, lambda_prior, low, high, out_dir / "marginals.png",
+    )
 
     print(
         "posterior mean/std (first 4 lambdas): "
