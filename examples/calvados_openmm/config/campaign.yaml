@@ -18,8 +18,7 @@ campaign:
   proteins:             # (Required) the proteins to stage and run; every
                         # id must exist in examples/calvados/c2_rg.csv.
                         # Empty list is an error.
-    - tau35
-    - CAHSD
+    - A1
     - GHRICD
     - p532070
     - Ash1
@@ -28,13 +27,6 @@ campaign:
     - SH4UD
     - Sic1
     - FhuA
-    - K10
-    - K27
-    - K25
-    - K32
-    - K23
-    - K44
-    - A1
     - M12FP12Y
     - P7FM7Y
     - M9FP6Y
@@ -59,15 +51,8 @@ campaign:
     - Hst5
     - Hst52
     - aSyn
-    - ACTR
     - RNaseA
     - p15PAF
-    - CoRNID
-    - PNt
-    - PNtS1
-    - PNtS4
-    - PNtS5
-    - PNtS6
   n_samples: 32         # (Required) Sobol points per protein: design rows
                         # 0..n_samples-1 of the seed-2026 sequence (2^5,
                         # so the scrambled Sobol balance warning never
@@ -77,13 +62,8 @@ campaign:
                         # protein arrays in the queue; each array
                         # throttles itself to 20 concurrent tasks, so 6
                         # arrays mean at most 120 running jobs
-  time_tier_limits:     # (Required) protein length N -> per-task wall-time
-                        # tier (first N < limit wins); the NO_RESUBMIT
-                        # resume chain backstops overruns
-    - [100, '00:30:00']   # N < 100: 1.8M production steps
-    - [200, '01:00:00']   # N < 200: up to 7.2M steps
-    - [300, '01:30:00']   # N < 300: up to 13.8M steps
-    - [1000000, '02:00:00']  # N >= 300: up to 22.2M steps (N=351)
+  time_tier_limits:     # (Required) First matching upper bound on residue count
+    - [1000000, '01:00:00']  # All proteins run 500 ns per sample
   slurm:                # (Required) per-task resources, mirror of the
                         # single-campaign protein_job.sh
     memory: 8G          # (Required) per-task memory
@@ -122,13 +102,7 @@ campaign:
                               # (pinned simulate.py), discarded
     checkpoint_interval: 500000   # (Required) steps between context checkpoints (sweep included)
     progress_interval: 50000      # (Required) steps between progress prints (sweep included)
-    # The production protocol - exactly ONE of these two specs (utils.md_protocol
-    # errors when both or neither are defined):
-    n_save_small: 3000        # (Required with the scaled spec) upstream N_save for N < 100
-    n_save_coeff: 3.0e-4      # (Required with the scaled spec) N_save =
-                              # ceil(n_save_coeff*N^2)*1000 for N >= 100
-    frames_per_sample: 600    # (Required with the scaled spec) production steps =
-                              # 600*N_save at dt_ps; frames every N_save steps
-                              # (exactly 600 frames, 30-370 ps by length)
-    # prod_steps: 50000000   # (alternative spec) explicit production length;
-    # report_interval: 1000  # (alternative spec) frames every report_interval steps
+    # For length scaling, replace both fields with n_save_small,
+    # n_save_coeff and frames_per_sample.
+    prod_steps: 50000000      # 500 ns at 0.01 ps per step
+    report_interval: 1000     # Save every 10 ps, giving 50,000 frames

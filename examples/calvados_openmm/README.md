@@ -54,9 +54,10 @@ If you already have `sobol_points.txt`, `rg_tau35.pt` and matching
 
 ### 1. Stage the sweep and run MD
 
-Use the case-sensitive protein IDs
-in [c2_rg.csv](../calvados/c2_rg.csv). The current
-[driver](config/campaign.yaml) lists 50 proteins and 32 samples per protein.
+The [driver](config/campaign.yaml) selects 35 proteins, including A1 and
+GHRICD, with 32 Sobol samples each. For this example,
+add `tau35` to `campaign.proteins` before staging. Protein IDs must match
+the case in [c2_rg.csv](../calvados/c2_rg.csv).
 
 ```bash
 python -m examples.calvados_openmm.stage_design_sweep          # stage all proteins
@@ -290,8 +291,8 @@ residues stay at their optimized λ values.
 
 The [M1_24 model](../calvados/) uses one bead per residue with terminal
 charge and mass corrections. Ashbaugh–Hatch and Yukawa energies are shifted
-at 2.4 and 4.0 nm. The default sweep discards 50 ps of equilibration and
-saves 600 frames per sample at a spacing determined by chain length.
+at 2.4 and 4.0 nm. The sweep discards 50 ps of equilibration and runs
+500 ns of production per sample, saving 50,000 frames at 10 ps intervals.
 
 ```bash
 python -m examples.calvados_openmm.build_pilot
